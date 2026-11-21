@@ -91,6 +91,17 @@ MOD_ALERT_CHANNEL: str = os.getenv("MOD_ALERT_CHANNEL", "mod-alerts").strip()
 MOD_ROLES: list[str] = _csv("MOD_ROLES", "Moderator,Admin,Mod")
 ANTIMANIP_BYPASS_MODS: bool = os.getenv("ANTIMANIP_BYPASS_MODS", "true").strip().lower() in {"1", "true", "yes"}
 
+# ── Verbal-entrapment watch (/rerunintel + 24/7 passive mod alerts) ──────
+# Detects messages that try to trap people with words (admission-baiting, info/
+# incrimination fishing, false confidentiality, coercion). Flags the TACTIC with a
+# confidence estimate — never a person's identity. Passive watch alerts mods
+# privately; off by default. /rerunintel works regardless (mods only).
+INTEL_WATCH_ENABLED: bool = os.getenv("INTEL_WATCH_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
+try:
+    INTEL_ALERT_THRESHOLD: float = float(os.getenv("INTEL_ALERT_THRESHOLD", "0.68") or 0.68)
+except ValueError:
+    INTEL_ALERT_THRESHOLD = 0.68
+
 # ── Anti-cyberbullying ───────────────────────────────────────────────────
 HARASS_FILTER_ENABLED: bool = os.getenv("HARASS_FILTER_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
 # How long (seconds) to mute a repeat offender. Default 30 minutes.

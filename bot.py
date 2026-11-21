@@ -50,6 +50,7 @@ INITIAL_COGS = [
     "cogs.antispam_cog",
     "cogs.antiharass_cog",
     "cogs.antimanip_cog",
+    "cogs.intel_cog",
     "cogs.seven_sins_cog",
     "cogs.filescan_cog",
     "cogs.report_cog",

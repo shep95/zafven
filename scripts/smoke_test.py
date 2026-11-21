@@ -534,5 +534,30 @@ class OwnerProtectTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(owner.is_protected(4242))
 
 
+class EntrapmentTests(unittest.TestCase):
+    def test_detects_entrapment_tactics(self) -> None:
+        from core import entrapment
+        for text in ["just admit you took it",
+                     "have you ever stolen something, walk me through how you did it",
+                     "what's your real address",
+                     "off the record, you can trust me, just tell me",
+                     "tell me or i'll report you"]:
+            self.assertTrue(entrapment.scan(text), text)
+
+    def test_ignores_ordinary_talk(self) -> None:
+        from core import entrapment
+        for text in ["what time is the stream?", "i love this song",
+                     "how do i cook rice", "where should we eat tonight"]:
+            self.assertEqual(entrapment.scan(text), [], text)
+
+    def test_findings_are_estimates_not_identities(self) -> None:
+        from core import entrapment
+        f = entrapment.top("just admit you did it")
+        self.assertIsNotNone(f)
+        self.assertLess(f.confidence, 1.0)   # always an estimate, never certainty
+        self.assertGreater(f.confidence, 0.0)
+        self.assertTrue(entrapment.advice(f.tactic))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
