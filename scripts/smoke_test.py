@@ -580,5 +580,36 @@ class SearchMatchTests(unittest.TestCase):
         self.assertFalse(_matches(self._msg("alpha", bot=True), ["alpha"], None, False, ""))
 
 
+class QuoteDesignTests(unittest.TestCase):
+    def test_every_background_meets_contrast(self) -> None:
+        from PIL import ImageDraw
+        from core import quoteimg as q
+        for bg in q.backgrounds():
+            base = q._background(bg); W, H = base.size
+            for text in ("short one", " ".join(["a quite long quote with many words"] * 4)):
+                lay = q._layout(ImageDraw.Draw(base.copy()), text, W, H)
+                p = q._place(base, q.THEMES[bg], lay)
+                veil = (0, 0, 0) if p.scrim_dark else (255, 255, 255)
+                c = q._worst_contrast(base, q._regions(W, lay, p.top), p.ink, veil, p.scrim)
+                self.assertGreaterEqual(c, 4.45, f"{bg}: {c:.2f}")
+
+    def test_random_background_varies_and_is_seed_stable(self) -> None:
+        from core import quoteimg as q
+        import random
+        picks = {random.Random(s).choice(q.backgrounds()) for s in range(40)}
+        self.assertEqual(picks, set(q.backgrounds()))
+        a = q.render_quote(None, "same", "x", seed=7)
+        b = q.render_quote(None, "same", "x", seed=7)
+        self.assertEqual(a, b)
+
+    def test_breaks_after_punctuation_not_weak_words(self) -> None:
+        from PIL import Image, ImageDraw
+        from core import quoteimg as q
+        d = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+        lines = q._balanced(d, "keep building. the empire is patient.", q._font(q._SERIF, 70), 600)
+        for line in lines[:-1]:
+            self.assertNotIn(line.split()[-1].lower(), q._WEAK)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

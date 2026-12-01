@@ -5,8 +5,9 @@ Two ways in:
     natural "quote this message" path; it reads that message + its author's avatar.
   • `/quote` — quote a message by link, or quote yourself with given text.
 
-The image is rendered locally (Pillow); no AI, no network beyond fetching the
-author's avatar.
+Cards are set on a random Asherin Empire background (amber / emerald / gold), with
+placement, ink and spacing computed per image (see core/quoteimg.py). Rendered
+locally with Pillow; no AI, no network beyond fetching the author's avatar.
 """
 from __future__ import annotations
 
@@ -44,8 +45,9 @@ async def _render_for(message: discord.Message) -> tuple[bytes | None, str]:
         return None, "there's no text in that message to quote (it's an image/embed/sticker only)."
     author = message.author
     avatar = await _avatar_bytes(author)
+    # random Asherin background per quote, seeded by the message so it's stable
     png = quoteimg.render_quote(
-        avatar, text, author.display_name, _handle(author), footer="made with zafven")
+        avatar, text, author.display_name, _handle(author), seed=message.id)
     return png, ""
 
 
@@ -105,7 +107,7 @@ class QuoteCog(commands.Cog):
             avatar = await _avatar_bytes(interaction.user)
             png = quoteimg.render_quote(
                 avatar, text.strip(), interaction.user.display_name,
-                _handle(interaction.user), footer="made with zafven")
+                _handle(interaction.user), seed=interaction.id)
             await interaction.followup.send(file=discord.File(_bytesio(png), filename="quote.png"))
             return
 
