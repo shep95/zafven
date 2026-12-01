@@ -154,18 +154,22 @@ class OwnerCog(commands.Cog):
 
 
     # ── /clear — wipe a channel's messages (owner) ───────────────────────────
-    @app_commands.command(name="clear", description="Owner: delete recent messages in a channel.")
+    @app_commands.command(name="clear", description="Owner: delete recent messages, or wipe a whole channel.")
     @app_commands.describe(amount="How many recent messages to delete (1–1000, default 100).",
-                           channel="Channel to clear (default: this one).")
+                           channel="Channel to clear (default: this one).",
+                           everything="Wipe the ENTIRE channel (recreates it with the same settings).")
     @app_commands.guild_only()
     async def clear(self, interaction: discord.Interaction, amount: int = 100,
-                    channel: discord.TextChannel | None = None) -> None:
+                    channel: discord.TextChannel | None = None, everything: bool = False) -> None:
         if self._deny_if_not_owner(interaction):
             await interaction.response.send_message("owner only.", ephemeral=True)
             return
         target = channel or interaction.channel
         if not isinstance(target, discord.TextChannel):
             await interaction.response.send_message("pick a text channel.", ephemeral=True)
+            return
+        if everything:
+            await self._confirm_wipe(interaction, target)
             return
         if not target.permissions_for(interaction.guild.me).manage_messages:
             await interaction.response.send_message(
@@ -181,6 +185,27 @@ class OwnerCog(commands.Cog):
             return
         await interaction.followup.send(f"🧹 cleared **{len(deleted)}** message(s) in {target.mention}.",
                                         ephemeral=True)
+
+    async def _confirm_wipe(self, interaction: discord.Interaction, target: discord.TextChannel) -> None:
+        """Wipe a whole channel by recreating it — instant at any size (purging
+        thousands of old messages one by one would take hours)."""
+        internal_categories = {config.USER_MEMORY_CATEGORY.lower(), config.MESSAGE_BACKUP_CATEGORY.lower()}
+        if (target.name == config.DATA_CHANNEL or target.name.startswith("zafven-")
+                or (target.category and target.category.name.lower() in internal_categories)):
+            await interaction.response.send_message(
+                "that's one of my internal data channels — wiping it would erase the bot's saved "
+                "state, so i won't.", ephemeral=True)
+            return
+        if not interaction.guild.me.guild_permissions.manage_channels:
+            await interaction.response.send_message(
+                "i need **Manage Channels** to wipe a whole channel.", ephemeral=True)
+            return
+        view = _WipeConfirm(interaction.user.id, target)
+        await interaction.response.send_message(
+            f"⚠️ wipe **all** of {target.mention}? i'll recreate it with the same name, topic, "
+            "permissions, category and position, and delete the old one. every message and pin is "
+            "gone for good, and links to old messages will break. this can't be undone.",
+            view=view, ephemeral=True)
 
     # ── /open — open a channel to everyone or to chosen roles (owner) ────────
     @app_commands.command(name="open", description="Owner: open a channel to the public or to a role.")
@@ -220,3 +245,35 @@ class OwnerCog(commands.Cog):
 
 async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(OwnerCog(bot))
+
+
+class _WipeConfirm(discord.ui.View):
+    """Two-step confirmation for `/clear everything:True` — owner only, 60s."""
+
+    def __init__(self, owner_id: int, target: discord.TextChannel) -> None:
+        super().__init__(timeout=60)
+        self.owner_id = owner_id
+        self.target = target
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.owner_id
+
+    @discord.ui.button(label="wipe the whole channel", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        self.stop()
+        await interaction.response.edit_message(content="🧹 wiping…", view=None)
+        old = self.target
+        try:
+            fresh = await old.clone(reason=f"/clear everything by owner {interaction.user}")
+            await fresh.edit(position=old.position)
+            await old.delete(reason=f"/clear everything by owner {interaction.user}")
+        except discord.HTTPException as exc:
+            await interaction.edit_original_response(content=f"couldn't wipe {old.mention}: {exc}")
+            return
+        await interaction.edit_original_response(content=f"🧹 wiped — {fresh.mention} is brand new and empty.")
+
+    @discord.ui.button(label="cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        self.stop()
+        await interaction.response.edit_message(content="cancelled — nothing was deleted.", view=None)
+

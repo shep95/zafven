@@ -1055,5 +1055,66 @@ class AvaScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(got, ["basketball_nba"])
 
 
+class ClearEverythingTests(unittest.IsolatedAsyncioTestCase):
+    def _interaction(self, user_id):
+        i = MagicMock()
+        i.user.id = user_id
+        i.response.send_message = AsyncMock()
+        i.response.edit_message = AsyncMock()
+        i.edit_original_response = AsyncMock()
+        i.guild.me.guild_permissions.manage_channels = True
+        return i
+
+    def _channel(self, name="general", category=None):
+        ch = MagicMock(spec=discord.TextChannel)
+        ch.name, ch.category, ch.position, ch.mention = name, category, 4, f"#{name}"
+        fresh = MagicMock(mention=f"#{name}")
+        fresh.edit = AsyncMock()
+        ch.clone = AsyncMock(return_value=fresh)
+        ch.delete = AsyncMock()
+        return ch, fresh
+
+    async def test_everything_asks_first_then_recreates_channel(self) -> None:
+        import config as cfg
+        from cogs.owner_cog import OwnerCog, _WipeConfirm
+        cog = OwnerCog(MagicMock())
+        ch, fresh = self._channel()
+        i = self._interaction(cfg.OWNER_ID)
+        await OwnerCog.clear.callback(cog, i, channel=ch, everything=True)
+        view = i.response.send_message.call_args.kwargs["view"]
+        self.assertIsInstance(view, _WipeConfirm)
+        ch.delete.assert_not_awaited()                       # nothing happens before confirming
+        await view.confirm.callback(self._interaction(cfg.OWNER_ID))
+        ch.clone.assert_awaited_once()
+        fresh.edit.assert_awaited_once_with(position=4)
+        ch.delete.assert_awaited_once()
+
+    async def test_cancel_and_non_owner_do_nothing(self) -> None:
+        import config as cfg
+        from cogs.owner_cog import OwnerCog, _WipeConfirm
+        ch, _ = self._channel()
+        view = _WipeConfirm(cfg.OWNER_ID, ch)
+        self.assertFalse(await view.interaction_check(self._interaction(cfg.OWNER_ID + 1)))
+        await view.cancel.callback(self._interaction(cfg.OWNER_ID))
+        ch.clone.assert_not_awaited()
+        cog = OwnerCog(MagicMock())
+        stranger = self._interaction(cfg.OWNER_ID + 1)
+        await OwnerCog.clear.callback(cog, stranger, channel=ch, everything=True)
+        self.assertIn("owner only", stranger.response.send_message.call_args.args[0])
+
+    async def test_internal_channels_cannot_be_wiped(self) -> None:
+        import config as cfg
+        from cogs.owner_cog import OwnerCog
+        cog = OwnerCog(MagicMock())
+        for ch, _ in (self._channel(cfg.DATA_CHANNEL),
+                      self._channel("asher-notes", MagicMock(name="cat"))):
+            if ch.category is not None:
+                ch.category.name = cfg.USER_MEMORY_CATEGORY
+            i = self._interaction(cfg.OWNER_ID)
+            await OwnerCog.clear.callback(cog, i, channel=ch, everything=True)
+            self.assertNotIn("view", i.response.send_message.call_args.kwargs)
+            ch.clone.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
