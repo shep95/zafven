@@ -153,5 +153,70 @@ class OwnerCog(commands.Cog):
         await interaction.response.send_message(f"🛡️ protected accounts:\n{body}", ephemeral=True)
 
 
+    # ── /clear — wipe a channel's messages (owner) ───────────────────────────
+    @app_commands.command(name="clear", description="Owner: delete recent messages in a channel.")
+    @app_commands.describe(amount="How many recent messages to delete (1–1000, default 100).",
+                           channel="Channel to clear (default: this one).")
+    @app_commands.guild_only()
+    async def clear(self, interaction: discord.Interaction, amount: int = 100,
+                    channel: discord.TextChannel | None = None) -> None:
+        if self._deny_if_not_owner(interaction):
+            await interaction.response.send_message("owner only.", ephemeral=True)
+            return
+        target = channel or interaction.channel
+        if not isinstance(target, discord.TextChannel):
+            await interaction.response.send_message("pick a text channel.", ephemeral=True)
+            return
+        if not target.permissions_for(interaction.guild.me).manage_messages:
+            await interaction.response.send_message(
+                f"i need **Manage Messages** in {target.mention} to clear it.", ephemeral=True)
+            return
+        amount = max(1, min(amount, 1000))
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            # messages newer than 14 days go in bulk; older ones are deleted one by one
+            deleted = await target.purge(limit=amount, reason=f"/clear by owner {interaction.user}")
+        except discord.HTTPException as exc:
+            await interaction.followup.send(f"couldn't clear {target.mention}: {exc}", ephemeral=True)
+            return
+        await interaction.followup.send(f"🧹 cleared **{len(deleted)}** message(s) in {target.mention}.",
+                                        ephemeral=True)
+
+    # ── /open — open a channel to everyone or to chosen roles (owner) ────────
+    @app_commands.command(name="open", description="Owner: open a channel to the public or to a role.")
+    @app_commands.describe(channel="Channel to open (default: this one).",
+                           role="Only open it to this role (default: everyone).",
+                           can_post="Let them send messages too, not just read (default: yes).")
+    @app_commands.guild_only()
+    async def open_channel(self, interaction: discord.Interaction,
+                           channel: discord.TextChannel | None = None,
+                           role: discord.Role | None = None, can_post: bool = True) -> None:
+        if self._deny_if_not_owner(interaction):
+            await interaction.response.send_message("owner only.", ephemeral=True)
+            return
+        target = channel or interaction.channel
+        if not isinstance(target, discord.TextChannel):
+            await interaction.response.send_message("pick a text channel.", ephemeral=True)
+            return
+        guild = interaction.guild
+        if not guild.me.guild_permissions.manage_roles:
+            await interaction.response.send_message(
+                "i need **Manage Roles** to change who can see channels.", ephemeral=True)
+            return
+        who = role or guild.default_role
+        try:
+            await target.set_permissions(
+                who, view_channel=True, read_message_history=True, send_messages=can_post,
+                reason=f"/open by owner {interaction.user}")
+        except discord.HTTPException as exc:
+            await interaction.response.send_message(f"couldn't open {target.mention}: {exc}", ephemeral=True)
+            return
+        label = "everyone" if role is None else role.mention
+        mode = "read + post" if can_post else "read-only"
+        await interaction.response.send_message(
+            f"🔓 {target.mention} is now open to {label} ({mode}).", ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none())
+
+
 async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(OwnerCog(bot))

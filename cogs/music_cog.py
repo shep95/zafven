@@ -518,7 +518,7 @@ class MusicCog(commands.Cog):
         state.queue = collections.deque(items)
         await interaction.response.send_message(f"🗑️ removed **{gone.title}** from the queue.")
 
-    @app_commands.command(name="clear", description="Clear the queue (keeps the current song playing).")
+    @app_commands.command(name="clearqueue", description="Clear the queue (keeps the current song playing).")
     @app_commands.guild_only()
     async def clear(self, interaction: discord.Interaction) -> None:
         if not self._can_control(interaction):

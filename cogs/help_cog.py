@@ -55,7 +55,7 @@ class HelpCog(commands.Cog):
                    "`/restartmusic` - restart the current song\n"
                    "`/defaultmusic add|list|remove|clear|start` - server creator default playlist\n"
                    "`/playlist add|list|remove|clear|start|share|accept|reject` - personal playlists\n"
-                   "`/loop track|queue|off` / `/queue` / `/shuffle` / `/remove <n>` / `/clear`\n"
+                   "`/loop track|queue|off` / `/queue` / `/shuffle` / `/remove <n>` / `/clearqueue`\n"
                    "`/nowplaying` / `/skip` / `/pause` / `/resume` / `/volume <0-200>` / `/stop`\n"
                    "`/247 on` - keep Zafven in the channel and rejoin after restart"),
             inline=False)
