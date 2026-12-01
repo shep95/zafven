@@ -59,6 +59,7 @@ INITIAL_COGS = [
     "cogs.listen_cog",
     "cogs.owner_cog",
     "cogs.search_cog",
+    "cogs.sports_cog",
     "cogs.quote_cog",
     "cogs.intelligence_cog",
     "cogs.help_cog",

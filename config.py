@@ -227,6 +227,20 @@ INVITE_LOG_CHANNEL: str = os.getenv("INVITE_LOG_CHANNEL", "invite-log").strip()
 # needs an external engine (off by default → sessions produce no transcripts).
 LISTEN_ENABLED: bool = os.getenv("LISTEN_ENABLED", "true").strip().lower() in {"1", "true", "yes"}
 
+# ── Daily sports-betting pick ────────────────────────────────────────────
+# Consensus de-vig + line-shopping model on real odds (The Odds API, free key at
+# https://the-odds-api.com). Off until ODDS_API_KEY is set. One pick per day per
+# server, posted to SPORTS_PICKS_CHANNEL (falls back to any channel with "bet").
+ODDS_API_KEY: str = os.getenv("ODDS_API_KEY", "").strip()
+SPORTS_PICKS_ENABLED: bool = os.getenv("SPORTS_PICKS_ENABLED", "true").strip().lower() in {"1", "true", "yes"}
+SPORTS_PICKS_CHANNEL: str = os.getenv("SPORTS_PICKS_CHANNEL", "sports-betting").strip()
+SPORTS_PICK_HOUR_UTC: int = _int("SPORTS_PICK_HOUR_UTC", 15)   # 15 UTC = 10am US Eastern
+SPORTS_PICK_REGION: str = os.getenv("SPORTS_PICK_REGION", "us").strip()
+SPORTS_PICK_SPORTS: list[str] = _csv(
+    "SPORTS_PICK_SPORTS",
+    "americanfootball_nfl,basketball_nba,baseball_mlb,icehockey_nhl,"
+    "americanfootball_ncaaf,basketball_ncaab,soccer_epl,mma_mixed_martial_arts")
+
 # ── Personal safety companion (check-ins + SOS; no recording) ────────────
 SAFETY_ENABLED: bool = os.getenv("SAFETY_ENABLED", "true").strip().lower() in {"1", "true", "yes"}
 # Optional channel name where SOS/overdue alerts are ALSO posted (blank = DM only).

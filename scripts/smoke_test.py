@@ -697,5 +697,50 @@ class MusicResilienceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ch.send.await_count, 1)
 
 
+class SportsPickTests(unittest.TestCase):
+    def _event(self, home_prices, away_prices, hours_out=6, books=5):
+        from datetime import datetime, timedelta, timezone
+        start = (datetime.now(timezone.utc) + timedelta(hours=hours_out)).isoformat()
+        bms = []
+        for i in range(books):
+            bms.append({"key": f"b{i}", "title": f"Book{i}", "markets": [{"key": "h2h", "outcomes": [
+                {"name": "Home", "price": home_prices[i]}, {"name": "Away", "price": away_prices[i]}]}]})
+        return {"sport_title": "NBA", "home_team": "Home", "away_team": "Away",
+                "commence_time": start, "bookmakers": bms}
+
+    def test_devig_sums_to_one(self) -> None:
+        from core.sportspick import _fair_probs
+        p = _fair_probs([{"name": "A", "price": 1.91}, {"name": "B", "price": 1.91}])
+        self.assertAlmostEqual(sum(p.values()), 1.0, places=9)
+        self.assertAlmostEqual(p["A"], 0.5, places=9)
+
+    def test_picks_the_mispriced_line(self) -> None:
+        from core import sportspick
+        # every book has a ~50/50 game, but one book hangs Away at 2.30 -> +EV
+        ev = self._event([1.91] * 5, [1.91, 1.91, 1.91, 1.91, 2.30])
+        pick = sportspick.choose([ev])
+        self.assertEqual(pick.selection, "Away")
+        self.assertEqual(pick.best_book, "Book4")
+        self.assertTrue(pick.has_edge)
+        self.assertGreater(pick.ev, 0.05)
+
+    def test_no_edge_is_labelled(self) -> None:
+        from core import sportspick
+        pick = sportspick.choose([self._event([1.91] * 5, [1.91] * 5)])
+        self.assertFalse(pick.has_edge)
+
+    def test_filters_thin_markets_and_far_games(self) -> None:
+        from core import sportspick
+        self.assertIsNone(sportspick.choose([self._event([1.9] * 3, [1.9] * 3, books=3)]))
+        self.assertIsNone(sportspick.choose([self._event([1.9] * 5, [1.9] * 5, hours_out=72)]))
+
+    def test_american_odds(self) -> None:
+        from core.sportspick import Pick
+        from datetime import datetime, timezone
+        mk = lambda d: Pick("s", "h", "a", datetime.now(timezone.utc), "x", 0.5, d, "b", 0, 5)  # noqa: E731
+        self.assertEqual(mk(2.5).american, "+150")
+        self.assertEqual(mk(1.5).american, "-200")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
