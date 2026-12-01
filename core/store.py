@@ -49,6 +49,7 @@ class DiscordStore:
     async def _get_channel(self) -> discord.TextChannel | None:
         existing = discord.utils.get(self.guild.text_channels, name=config.DATA_CHANNEL)
         if existing:
+            await hide_channel(existing)
             return existing
         me = self.guild.me
         if not me.guild_permissions.manage_channels:
@@ -87,6 +88,37 @@ class DiscordStore:
                     self._messages[namespace] = await self.channel.send(content=marker, file=file)
             except discord.HTTPException as exc:
                 log.warning("Store write failed (%s): %s", namespace, exc)
+
+
+async def hide_channel(channel: discord.TextChannel) -> bool:
+    """Make an internal channel invisible to @everyone and every role, leaving only
+    the bot (and the server owner/Administrators, whom Discord always lets through —
+    no bot can hide a channel from them). Idempotent; returns True if it changed."""
+    guild = channel.guild
+    me = guild.me
+    if not me.guild_permissions.manage_roles and not me.guild_permissions.manage_channels:
+        return False
+    changed = False
+    try:
+        current = channel.overwrites_for(guild.default_role)
+        if current.view_channel is not False:
+            await channel.set_permissions(guild.default_role, view_channel=False,
+                                          reason="zafven: keep internal data channel hidden")
+            changed = True
+        for target, ow in list(channel.overwrites.items()):
+            if target == me or target == guild.default_role:
+                continue
+            if ow.view_channel is True:
+                await channel.set_permissions(target, overwrite=None,
+                                              reason="zafven: keep internal data channel hidden")
+                changed = True
+        if channel.overwrites_for(me).view_channel is not True:
+            await channel.set_permissions(me, view_channel=True, send_messages=True,
+                                          attach_files=True, read_message_history=True)
+            changed = True
+    except discord.HTTPException as exc:
+        log.warning("Could not hide %s in %s: %s", channel.name, guild.name, exc)
+    return changed
 
 
 async def get_store(guild: discord.Guild) -> DiscordStore:
