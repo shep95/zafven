@@ -75,7 +75,13 @@ def contrast(l1: float, l2: float) -> float:
 def _region_lums(bg: Image.Image, box: tuple[int, int, int, int]) -> list[float]:
     """Relative luminance of a downsampled region (fast, enough for percentiles)."""
     crop = bg.crop(box).resize((48, 24), Image.BILINEAR)
-    return sorted(rel_lum(px) for px in crop.getdata())
+    return sorted(rel_lum(px) for px in _pixels(crop))
+
+
+def _pixels(img: Image.Image):
+    """Pixel iterator that works before and after Pillow 14 removes getdata()."""
+    flat = getattr(img, "get_flattened_data", None)
+    return flat() if flat else img.getdata()
 
 
 def _pct(vals: list[float], p: float) -> float:
@@ -244,7 +250,7 @@ def _worst_contrast(bg: Image.Image, boxes, ink, veil_rgb, s: float) -> float:
         crop = bg.crop(box).resize((64, 20), Image.BILINEAR)
         if s > 0:
             crop = Image.blend(crop, Image.new("RGB", crop.size, veil_rgb), s)
-        lums = sorted(rel_lum(px) for px in crop.getdata())
+        lums = sorted(rel_lum(px) for px in _pixels(crop))
         ref = _pct(lums, 0.95) if light_ink else _pct(lums, 0.05)
         worst = min(worst, contrast(li, ref))
     return worst

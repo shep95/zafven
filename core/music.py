@@ -11,7 +11,8 @@ import asyncio
 import logging
 import os
 import tempfile
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field, replace
 
 import config
 
@@ -66,6 +67,27 @@ class Track:
     thumbnail: str | None
     requester: str         # display name of whoever queued it
     requester_id: int = 0  # their Discord user id (for self-skip / DJ checks)
+    # When stream_url was fetched. Direct media URLs expire (YouTube in hours,
+    # SoundCloud in minutes), so a looped track must be re-resolved before replay.
+    resolved_at: float = field(default_factory=time.time)
+
+
+# Re-resolve any track whose stream URL is older than this before playing it.
+STREAM_TTL_SECONDS = 20 * 60
+
+
+def is_stale(track: "Track", now: float | None = None) -> bool:
+    return ((now or time.time()) - track.resolved_at) > STREAM_TTL_SECONDS
+
+
+async def refresh(track: "Track") -> "Track | None":
+    """Fetch a fresh stream URL for an existing track (same page, same requester).
+    Returns the refreshed track, or None if it can no longer be resolved."""
+    fresh, _reason = await resolve(track.webpage_url, track.requester, track.requester_id)
+    if fresh is None:
+        return None
+    return replace(track, stream_url=fresh.stream_url, resolved_at=time.time(),
+                   duration=fresh.duration or track.duration)
 
 
 # Player clients to try, in order. `android` first — it's what reliably got past

@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import logging
+import time
 
 import discord
 from discord import app_commands
@@ -31,7 +32,8 @@ _NS_USER_PLAYLISTS = "music_user_playlists"      # {user_id: {"queries": [str]}}
 
 class _GuildState:
     __slots__ = ("queue", "current", "lock", "channel_id", "volume", "loop_mode",
-                 "skip_flag", "stay", "home_channel_id")
+                 "skip_flag", "stay", "home_channel_id", "started_at", "fail_streak",
+                 "announced_url")
 
     def __init__(self) -> None:
         self.queue: collections.deque[music.Track] = collections.deque()
@@ -43,6 +45,9 @@ class _GuildState:
         self.skip_flag: bool = False         # set by /skip so a loop doesn't replay it
         self.stay: bool = False              # 24/7 mode — stay in the VC + rejoin
         self.home_channel_id: int | None = None  # the VC to hold / rejoin in 24/7 mode
+        self.started_at: float = 0.0         # monotonic time the current track began
+        self.fail_streak: int = 0            # consecutive instant stream failures
+        self.announced_url: str = ""         # last "now playing" posted (no repeat spam)
 
 
 class MusicError(Exception):
@@ -53,6 +58,13 @@ class MusicError(Exception):
 # stale voice session, …) — give up so the bot doesn't join/leave in a loop.
 _REJOIN_MAX = 3
 _REJOIN_WINDOW = 120.0  # 3 rejoins in 2 min = flapping → disable 24/7 to stop the loop
+
+# A track that "ends" this soon after starting didn't finish — its stream failed
+# (expired URL, YouTube bot-check, network). Repeated failures back off instead of
+# spinning through the queue; retries continue until a user stops the music.
+_QUICK_FAIL_SECONDS = 8.0
+_FAIL_BACKOFF_START = 15.0
+_FAIL_BACKOFF_MAX = 300.0
 
 
 class MusicCog(commands.Cog):
@@ -158,6 +170,15 @@ class MusicCog(commands.Cog):
             # playing. That way a failed vc.play (e.g. a stale connection) never
             # vanishes the song.
             track = state.queue[0]
+            # Direct stream URLs expire; a looped or long-queued track needs a fresh
+            # one or FFmpeg is refused and the song "ends" instantly.
+            if music.is_stale(track):
+                fresh = await music.refresh(track)
+                if fresh is not None and state.queue and state.queue[0] is track:
+                    state.queue[0] = fresh
+                    track = fresh
+                if vc is None or not vc.is_connected() or vc.is_playing() or vc.is_paused():
+                    return None
             try:
                 source = discord.FFmpegPCMAudio(
                     track.stream_url,
@@ -187,6 +208,7 @@ class MusicCog(commands.Cog):
             # Started successfully — now it's safe to remove it from the queue.
             state.queue.popleft()
             state.current = track
+            state.started_at = time.monotonic()
             return track
 
     async def _on_track_end(self, guild: discord.Guild) -> None:
@@ -201,25 +223,88 @@ class MusicCog(commands.Cog):
 
     async def _advance(self, guild: discord.Guild) -> None:
         state = self._state(guild.id)
-        # Decide what happens to the track that just finished, based on loop mode.
         finished = state.current
         skipping = state.skip_flag
         state.skip_flag = False
+        vc = guild.voice_client
+
+        # The voice connection dropped mid-song (24/7 rejoin, network blip). That's
+        # not the song finishing — keep it at the front so playback resumes on rejoin,
+        # and don't announce a false "queue finished".
+        if vc is None or not vc.is_connected():
+            if finished is not None and not skipping:
+                state.queue.appendleft(finished)
+            state.current = None
+            return
+
+        # Did the track actually play, or did its stream fail instantly?
+        played = time.monotonic() - state.started_at if state.started_at else 0.0
+        quick_fail = (finished is not None and not skipping and played < _QUICK_FAIL_SECONDS
+                      and (finished.duration == 0 or finished.duration > _QUICK_FAIL_SECONDS * 2))
+        if quick_fail:
+            state.fail_streak += 1
+            finished.resolved_at = 0.0          # force a fresh stream URL next time
+        elif finished is not None:
+            state.fail_streak = 0
+
         if finished is not None:
-            if state.loop_mode == "track" and not skipping:
-                state.queue.appendleft(finished)   # replay the same song
+            if quick_fail and state.fail_streak < 2:
+                state.queue.appendleft(finished)    # one retry of the same song, fresh URL
+            elif quick_fail:
+                if state.loop_mode in ("track", "queue"):
+                    state.queue.append(finished)    # keep it in rotation, try the others
+                # loop off: drop the dead track and move on
+            elif state.loop_mode == "track" and not skipping:
+                state.queue.appendleft(finished)    # replay the same song
             elif state.loop_mode == "queue":
-                state.queue.append(finished)        # send it to the back of the rotation
+                state.queue.append(finished)        # back of the rotation
+        state.current = None
+
+        # Several failures in a row: wait (15s, 30s, … up to 5 min) instead of spinning.
+        if state.fail_streak >= 3 and state.queue:
+            delay = min(_FAIL_BACKOFF_MAX, _FAIL_BACKOFF_START * 2 ** (state.fail_streak - 3))
+            if state.fail_streak == 3:
+                await self._notice(guild, "⚠️ streams keep failing (likely YouTube blocking this "
+                                          "host, or a network blip) — i'll keep retrying on my own. "
+                                          "`/stop` ends it.")
+            self.bot.loop.create_task(self._retry_after(guild, delay))
+            return
+
         track = await self._start_next(guild)
+        if track is not None:
+            await self._announce(guild, track)
+        elif not state.queue:
+            state.announced_url = ""
+            await self._notice(guild, "✅ queue finished — use `/play` for more, or `/stop` to clear off.")
+
+    async def _retry_after(self, guild: discord.Guild, delay: float) -> None:
+        await asyncio.sleep(delay)
+        vc = guild.voice_client
+        if vc is None or not vc.is_connected() or vc.is_playing() or vc.is_paused():
+            return
+        track = await self._start_next(guild)
+        if track is not None:
+            await self._announce(guild, track)
+
+    async def _announce(self, guild: discord.Guild, track: music.Track) -> None:
+        """Post 'now playing' only when the song changes — a looped song doesn't spam."""
+        state = self._state(guild.id)
+        if track.webpage_url == state.announced_url:
+            return
+        state.announced_url = track.webpage_url
         channel = guild.get_channel(state.channel_id) if state.channel_id else None
-        if track is not None and isinstance(channel, discord.abc.Messageable):
+        if isinstance(channel, discord.abc.Messageable):
             try:
                 await channel.send(embed=self._now_playing_embed(track))
             except discord.HTTPException:
                 pass
-        elif track is None and isinstance(channel, discord.abc.Messageable):
+
+    async def _notice(self, guild: discord.Guild, text: str) -> None:
+        state = self._state(guild.id)
+        channel = guild.get_channel(state.channel_id) if state.channel_id else None
+        if isinstance(channel, discord.abc.Messageable):
             try:
-                await channel.send("✅ queue finished — use `/play` for more, or `/stop` to clear off.")
+                await channel.send(text)
             except discord.HTTPException:
                 pass
 
@@ -275,6 +360,7 @@ class MusicCog(commands.Cog):
             state.current = None
             started = await self._start_next(interaction.guild)
             if started is not None:
+                self._state(interaction.guild.id).announced_url = started.webpage_url
                 await interaction.followup.send(embed=self._now_playing_embed(started))
                 return
         where = "up next" if front else f"position {len(state.queue)} in line"
@@ -334,6 +420,7 @@ class MusicCog(commands.Cog):
         if not vc.is_playing() and not vc.is_paused() and state.current is None:
             started = await self._start_next(interaction.guild)
             if started is not None:
+                state.announced_url = started.webpage_url
                 await interaction.followup.send(
                     f"Started **{label}** on loop.", embed=self._now_playing_embed(started))
                 return
@@ -640,6 +727,8 @@ class MusicCog(commands.Cog):
         state = self._state(interaction.guild.id)
         state.queue.clear()
         state.current = None
+        state.fail_streak = 0
+        state.announced_url = ""
         state.stay = False   # stop overrides 24/7 — we're actually leaving
         state.home_channel_id = None
         await self._save_247(interaction.guild, None)
@@ -709,7 +798,11 @@ class MusicCog(commands.Cog):
         state.home_channel_id = None
         state.queue.clear()
         state.current = None
+        state.fail_streak = 0
+        state.announced_url = ""
         state.loop_mode = "off"
+        state.fail_streak = 0
+        state.announced_url = ""
         self._rejoin_hist.pop(guild.id, None)
         await self._save_247(guild, None)
         vc = guild.voice_client
@@ -758,6 +851,12 @@ class MusicCog(commands.Cog):
                 await asyncio.wait_for(vc.move_to(channel), timeout=20)
         except (discord.ClientException, discord.HTTPException, asyncio.TimeoutError) as exc:
             log.info("24/7 rejoin failed in %s: %s", guild.id, exc)
+            return
+        # Back in the channel — pick the music back up where it dropped.
+        if state.queue:
+            track = await self._start_next(guild)
+            if track is not None:
+                await self._announce(guild, track)
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:

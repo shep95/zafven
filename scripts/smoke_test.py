@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import config
+import discord
 from core.brain_loader import load, persona_system_prompt
 from cogs.chat_cog import PSYCH_REQUEST_RE, ChatCog
 
@@ -609,6 +610,91 @@ class QuoteDesignTests(unittest.TestCase):
         lines = q._balanced(d, "keep building. the empire is patient.", q._font(q._SERIF, 70), 600)
         for line in lines[:-1]:
             self.assertNotIn(line.split()[-1].lower(), q._WEAK)
+
+
+class MusicResilienceTests(unittest.IsolatedAsyncioTestCase):
+    def _cog(self):
+        from cogs.music_cog import MusicCog
+        bot = MagicMock()
+        bot.loop.create_task = MagicMock()
+        return MusicCog(bot), bot
+
+    def _track(self, url="https://x/1", duration=200, resolved_at=None):
+        from core import music
+        import time as _t
+        t = music.Track(title="t", webpage_url=url, stream_url="s", duration=duration,
+                        uploader="", thumbnail=None, requester="r")
+        if resolved_at is not None:
+            t.resolved_at = resolved_at
+        else:
+            t.resolved_at = _t.time()
+        return t
+
+    def _guild(self, connected=True):
+        g = MagicMock(); g.id = 1
+        vc = MagicMock()
+        vc.is_connected.return_value = connected
+        vc.is_playing.return_value = False
+        vc.is_paused.return_value = False
+        g.voice_client = vc
+        g.get_channel.return_value = None
+        return g, vc
+
+    async def test_disconnect_keeps_song_and_stays_quiet(self) -> None:
+        cog, _ = self._cog()
+        g, _vc = self._guild(connected=False)
+        st = cog._state(1); t = self._track(); st.current = t
+        await cog._advance(g)
+        self.assertIs(st.queue[0], t)          # resumes after rejoin
+        self.assertIsNone(st.current)
+
+    async def test_instant_failure_retries_with_fresh_url(self) -> None:
+        import time as _t
+        cog, _ = self._cog()
+        g, vc = self._guild()
+        st = cog._state(1); t = self._track(); st.current = t
+        st.started_at = _t.monotonic()          # "ended" immediately
+        with patch("discord.FFmpegPCMAudio"), patch("discord.PCMVolumeTransformer"), \
+             patch("core.music.refresh", AsyncMock(return_value=None)):
+            await cog._advance(g)
+        self.assertEqual(st.fail_streak, 1)
+        self.assertEqual(t.resolved_at, 0.0)   # forced refresh next time
+        vc.play.assert_called_once()            # retried the same song
+
+    async def test_repeated_failures_back_off_instead_of_spinning(self) -> None:
+        import time as _t
+        cog, bot = self._cog()
+        g, vc = self._guild()
+        st = cog._state(1); st.loop_mode = "queue"
+        st.queue.extend([self._track("https://x/2"), self._track("https://x/3")])
+        st.current = self._track(); st.fail_streak = 2; st.started_at = _t.monotonic()
+        await cog._advance(g)
+        self.assertEqual(st.fail_streak, 3)
+        vc.play.assert_not_called()             # waited instead of starting
+        bot.loop.create_task.assert_called()    # retry scheduled
+        bot.loop.create_task.call_args.args[0].close()   # don't leave the coroutine dangling
+
+    async def test_stale_url_is_refreshed_before_play(self) -> None:
+        cog, _ = self._cog()
+        g, vc = self._guild()
+        st = cog._state(1); old = self._track(resolved_at=0.0); st.queue.append(old)
+        fresh = self._track(); fresh.stream_url = "fresh-url"
+        with patch("discord.FFmpegPCMAudio") as ff, patch("discord.PCMVolumeTransformer"), \
+             patch("core.music.refresh", AsyncMock(return_value=fresh)):
+            started = await cog._start_next(g)
+        self.assertIs(started, fresh)
+        self.assertEqual(ff.call_args.args[0], "fresh-url")
+
+    async def test_looped_song_announced_once(self) -> None:
+        cog, _ = self._cog()
+        g, _vc = self._guild()
+        ch = MagicMock(spec=discord.TextChannel); ch.send = AsyncMock()
+        g.get_channel.return_value = ch
+        st = cog._state(1); st.channel_id = 9
+        t = self._track()
+        await cog._announce(g, t)
+        await cog._announce(g, t)
+        self.assertEqual(ch.send.await_count, 1)
 
 
 if __name__ == "__main__":
