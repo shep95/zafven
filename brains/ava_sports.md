@@ -1,6 +1,7 @@
 # Ava Sports-Betting — methodology contract
 
-Source: "Ava Sports-Betting" spec (supplied by Asher). Implemented in `core/ava.py`
+Source: "Ava Sports-Betting" spec (supplied by Asher). Runs daily at 12:00 PM Eastern
+on the day's best game from whichever major sport is in season. Implemented in `core/ava.py`
 (analysis) and `cogs/sports_cog.py` (daily post + `/sportspick`). This file is the
 reference for what Ava does and what it deliberately does not do.
 

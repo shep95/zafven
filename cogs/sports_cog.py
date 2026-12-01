@@ -1,8 +1,11 @@
 """Ava sports-betting — one sharp-style game read a day, posted to the betting channel.
 
-Daily at SPORTS_PICK_HOUR_UTC:
-  1. scan moneylines for every configured sport (cheap: 1 credit per sport),
-  2. choose the game with the best expected-value price (core/sportspick.py),
+Daily at 12:00 PM Eastern (SPORTS_PICK_TIME / SPORTS_PICK_TZ, daylight-saving aware):
+  1. check which major sports are in season today (free) and scan their moneylines
+     (1 credit per in-season sport),
+  2. choose today's game with the best expected-value price — that game's sport is
+     the "sport of the day" (core/sportspick.py); if nothing starts today, the next
+     36 hours are used instead,
   3. pull moneyline + spread + total for just that game from every book,
   4. run the Ava analysis (core/ava.py): cross-book comparison, sharp vs retail,
      line movement, spread/ML discrepancy, total skew → winner, numeric confidence
@@ -20,6 +23,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import aiohttp
 import discord
@@ -49,6 +53,35 @@ def _pick_channel(guild: discord.Guild) -> discord.TextChannel | None:
     return next((c for c in usable if "bet" in c.name.lower()), None)
 
 
+def _zone() -> dt.tzinfo:
+    try:
+        return ZoneInfo(config.SPORTS_PICK_TZ or "America/New_York")
+    except (ZoneInfoNotFoundError, ValueError):
+        log.warning("unknown SPORTS_PICK_TZ %r — using America/New_York", config.SPORTS_PICK_TZ)
+        return ZoneInfo("America/New_York")
+
+
+def _post_time() -> dt.time:
+    try:
+        hh, mm = (int(x) for x in (config.SPORTS_PICK_TIME or "12:00").split(":", 1))
+        return dt.time(hh % 24, mm % 60)
+    except ValueError:
+        return dt.time(12, 0)
+
+
+def is_post_window(now_local: dt.datetime) -> bool:
+    """True from the post time until SPORTS_PICK_LATEST_HOUR (local time)."""
+    start = _post_time()
+    return (now_local.time() >= start
+            and now_local.hour < max(config.SPORTS_PICK_LATEST_HOUR, start.hour + 1))
+
+
+def end_of_sports_day(now_local: dt.datetime) -> dt.datetime:
+    """Games that start before 4 AM local the next morning count as 'today'."""
+    nxt = (now_local + dt.timedelta(days=1)).date()
+    return dt.datetime.combine(nxt, dt.time(4, 0), tzinfo=now_local.tzinfo)
+
+
 def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
@@ -56,7 +89,7 @@ def _clip(text: str, limit: int) -> str:
 def _embed(r: ava.AvaReport) -> discord.Embed:
     when = f"<t:{int(r.commence.timestamp())}:F>"
     sections = ava.render_sections(r)
-    desc = (f"**GAME: {r.away} @ {r.home}** · {r.sport}\n{when}\n\n"
+    desc = (f"**sport of the day: {r.sport}**\n**GAME: {r.away} @ {r.home}**\n{when}\n\n"
             f"**moneyline comparison**\n{sections['moneyline']}")
     embed = discord.Embed(title="📊 ava sports-betting", description=_clip(desc, 3900),
                           color=discord.Color.gold() if r.has_edge else discord.Color.dark_gold())
@@ -116,15 +149,22 @@ class SportsCog(commands.Cog):
 
     async def _make_report(self, team: str | None = None) -> tuple[ava.AvaReport | None, str]:
         async with aiohttp.ClientSession() as session:
+            sports = await sportspick.active_sports(
+                session, config.ODDS_API_KEY, config.SPORTS_PICK_SPORTS)
+            if not sports:
+                return None, "none of the major sports are in season right now — no pick today."
             events = await sportspick.fetch_events(
-                session, config.ODDS_API_KEY, config.SPORTS_PICK_SPORTS, config.SPORTS_PICK_REGION)
+                session, config.ODDS_API_KEY, sports, config.SPORTS_PICK_REGION)
             if team:
                 event = sportspick.find_event(events, team)
                 if event is None:
-                    return None, (f"no upcoming game found for **{team}** in the configured sports "
-                                  "(check spelling, or the sport may be off-season).")
+                    return None, (f"no upcoming game found for **{team}** in the major sports "
+                                  "in season (check spelling, or the sport may be off-season).")
             else:
-                pick = sportspick.choose(events)
+                # sport of the day = the sport of today's best game; fall back to the
+                # next 36 hours when nothing on today's slate qualifies.
+                today_end = end_of_sports_day(dt.datetime.now(_zone()))
+                pick = sportspick.choose(events, until=today_end) or sportspick.choose(events)
                 if pick is None:
                     return None, ("no qualifying games on the board right now (off-season, or too "
                                   "few books pricing them). nothing to pick.")
@@ -154,10 +194,15 @@ class SportsCog(commands.Cog):
             return None, "not enough books priced that game to compare (the spec needs at least two)."
         return report, ""
 
-    # ── daily post ───────────────────────────────────────────────────────
-    @tasks.loop(time=dt.time(hour=config.SPORTS_PICK_HOUR_UTC % 24, tzinfo=dt.timezone.utc))
+    # ── daily post (12:00 PM Eastern by default) ─────────────────────────
+    # Checked every 5 minutes against local time instead of a fixed UTC hour, so it
+    # follows daylight saving and still posts once if the bot restarts around noon.
+    @tasks.loop(minutes=5)
     async def _daily(self) -> None:
-        today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        now_local = dt.datetime.now(_zone())
+        if not is_post_window(now_local):
+            return
+        today = now_local.strftime("%Y-%m-%d")
         targets = []
         for guild in self.bot.guilds:
             channel = _pick_channel(guild)
@@ -179,6 +224,8 @@ class SportsCog(commands.Cog):
             return
         if report is None:
             log.info("sports pick: %s", why)
+            for _channel, s in targets:     # don't re-scan every 5 minutes on an empty day
+                await s.set(_NS_LAST, {"date": today, "skipped": why[:200]})
             return
         for channel, s in targets:
             try:

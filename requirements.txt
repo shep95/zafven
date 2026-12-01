@@ -14,3 +14,4 @@ aiohttp>=3.9.0
 yt-dlp>=2024.8.6
 # Quote-card rendering (Asherin backgrounds), avatar masking, bounded image decoding.
 Pillow>=10.4.0
+tzdata>=2024.1  # IANA time zones for the Eastern-time sports schedule

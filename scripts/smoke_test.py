@@ -1001,5 +1001,59 @@ class AvaSportsTests(unittest.TestCase):
         self.assertIsNone(sportspick.find_event([ev], "lakers"))
 
 
+class AvaScheduleTests(unittest.IsolatedAsyncioTestCase):
+    """12:00 PM Eastern schedule, DST-aware; sport of the day from today's slate."""
+
+    def test_noon_eastern_in_winter_and_summer(self) -> None:
+        import datetime as dt
+        from zoneinfo import ZoneInfo
+        from cogs.sports_cog import is_post_window
+        et = ZoneInfo("America/New_York")
+        self.assertFalse(is_post_window(dt.datetime(2026, 12, 1, 11, 59, tzinfo=et)))
+        self.assertTrue(is_post_window(dt.datetime(2026, 12, 1, 12, 0, tzinfo=et)))   # EST = 17:00 UTC
+        self.assertTrue(is_post_window(dt.datetime(2026, 7, 1, 12, 5, tzinfo=et)))    # EDT = 16:05 UTC
+        self.assertFalse(is_post_window(dt.datetime(2026, 7, 1, 21, 0, tzinfo=et)))   # too late to post
+        noon_winter = dt.datetime(2026, 12, 1, 12, 0, tzinfo=et).astimezone(dt.timezone.utc)
+        noon_summer = dt.datetime(2026, 7, 1, 12, 0, tzinfo=et).astimezone(dt.timezone.utc)
+        self.assertEqual((noon_winter.hour, noon_summer.hour), (17, 16))
+
+    def test_today_filter_prefers_todays_games(self) -> None:
+        import datetime as dt
+        from core import sportspick
+        now = dt.datetime(2026, 12, 1, 17, 0, tzinfo=dt.timezone.utc)
+
+        def event(eid, sport, hours, home_odds):
+            start = (now + dt.timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
+            books = [{"key": f"b{i}", "title": f"B{i}", "markets": [{"key": "h2h", "outcomes": [
+                {"name": "H", "price": home_odds}, {"name": "A", "price": 2.0}]}]} for i in range(5)]
+            return {"id": eid, "sport_key": sport, "sport_title": sport, "commence_time": start,
+                    "home_team": "H", "away_team": "A", "bookmakers": books}
+
+        today = event("nba1", "basketball_nba", 3, 1.9)
+        tomorrow = event("nfl1", "americanfootball_nfl", 30, 1.9)
+        until = now + dt.timedelta(hours=12)
+        pick = sportspick.choose([tomorrow, today], now, until=until)
+        self.assertEqual((pick.event_id, pick.sport_key), ("nba1", "basketball_nba"))
+        self.assertIsNone(sportspick.choose([tomorrow], now, until=until))
+
+    async def test_only_in_season_sports_are_scanned(self) -> None:
+        from core import sportspick
+
+        class Resp:
+            status = 200
+            async def json(self):
+                return [{"key": "basketball_nba", "active": True},
+                        {"key": "baseball_mlb", "active": False}]
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+
+        session = MagicMock()
+        session.get = MagicMock(return_value=Resp())
+        got = await sportspick.active_sports(session, "k", ["basketball_nba", "baseball_mlb"])
+        self.assertEqual(got, ["basketball_nba"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

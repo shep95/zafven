@@ -173,19 +173,27 @@ INVITE_LOG_CHANNEL: str = os.getenv("INVITE_LOG_CHANNEL", "invite-log").strip()
 # needs an external engine (off by default → sessions produce no transcripts).
 LISTEN_ENABLED: bool = os.getenv("LISTEN_ENABLED", "true").strip().lower() in {"1", "true", "yes"}
 
-# ── Daily sports-betting pick ────────────────────────────────────────────
-# Consensus de-vig + line-shopping model on real odds (The Odds API, free key at
-# https://the-odds-api.com). Off until ODDS_API_KEY is set. One pick per day per
-# server, posted to SPORTS_PICKS_CHANNEL (falls back to any channel with "bet").
+# ── Ava sports-betting (daily game read) ─────────────────────────────────
+# Real odds from The Odds API (https://the-odds-api.com). Off until ODDS_API_KEY is
+# set. Every day at SPORTS_PICK_TIME in SPORTS_PICK_TZ (default 12:00 PM Eastern,
+# daylight-saving aware) Ava looks at the major sports in season, picks the day's
+# best game from whichever sport has it, and posts one read per server to
+# SPORTS_PICKS_CHANNEL (falls back to any channel with "bet" in its name).
 ODDS_API_KEY: str = os.getenv("ODDS_API_KEY", "").strip()
 SPORTS_PICKS_ENABLED: bool = os.getenv("SPORTS_PICKS_ENABLED", "true").strip().lower() in {"1", "true", "yes"}
 SPORTS_PICKS_CHANNEL: str = os.getenv("SPORTS_PICKS_CHANNEL", "sports-betting").strip()
-SPORTS_PICK_HOUR_UTC: int = _int("SPORTS_PICK_HOUR_UTC", 15)   # 15 UTC = 10am US Eastern
+SPORTS_PICK_TIME: str = os.getenv("SPORTS_PICK_TIME", "12:00").strip()
+SPORTS_PICK_TZ: str = os.getenv("SPORTS_PICK_TZ", "America/New_York").strip()
+# Don't post a missed pick after this local hour (e.g. bot was down all afternoon).
+SPORTS_PICK_LATEST_HOUR: int = _int("SPORTS_PICK_LATEST_HOUR", 20)
 SPORTS_PICK_REGION: str = os.getenv("SPORTS_PICK_REGION", "us").strip()
+# Major sports Ava chooses from. Only the ones in season today are scanned (the
+# in-season check costs no API credits).
 SPORTS_PICK_SPORTS: list[str] = _csv(
     "SPORTS_PICK_SPORTS",
     "americanfootball_nfl,basketball_nba,baseball_mlb,icehockey_nhl,"
-    "americanfootball_ncaaf,basketball_ncaab,soccer_epl,mma_mixed_martial_arts")
+    "americanfootball_ncaaf,basketball_ncaab,basketball_wnba,soccer_epl,"
+    "soccer_uefa_champs_league,soccer_usa_mls,mma_mixed_martial_arts")
 
 # ── /import social mirroring (owner only) ────────────────────────────────
 # X/Twitter needs a paid-tier X API bearer token to read timelines; Bluesky,

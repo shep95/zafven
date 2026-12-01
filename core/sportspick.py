@@ -116,12 +116,33 @@ def evaluate_event(event: dict, now: datetime | None = None) -> list[Pick]:
     return picks
 
 
-def choose(events: list[dict], now: datetime | None = None) -> Pick | None:
-    """The single highest-EV pick across all events (a 'lean' if none is positive)."""
-    candidates = [p for e in events for p in evaluate_event(e, now)]
+def choose(events: list[dict], now: datetime | None = None,
+           until: datetime | None = None) -> Pick | None:
+    """The single highest-EV pick across all events (a 'lean' if none is positive).
+    With `until`, only games starting before it count (e.g. "today's games")."""
+    candidates = [p for e in events for p in evaluate_event(e, now)
+                  if until is None or p.commence <= until]
     if not candidates:
         return None
     return max(candidates, key=lambda p: (p.ev, p.books))
+
+
+async def active_sports(session: aiohttp.ClientSession, api_key: str,
+                        wanted: list[str]) -> list[str]:
+    """Which of `wanted` are in season right now. The /sports endpoint costs no
+    credits. On any failure, fall back to scanning everything wanted."""
+    try:
+        async with session.get(f"{API_BASE}/sports", params={"apiKey": api_key},
+                               timeout=aiohttp.ClientTimeout(total=15)) as r:
+            if r.status == 401:
+                raise PermissionError("the odds api rejected the key (401)")
+            if r.status != 200:
+                return list(wanted)
+            data = await r.json()
+    except (aiohttp.ClientError, TimeoutError):
+        return list(wanted)
+    active = {s.get("key") for s in data if isinstance(s, dict) and s.get("active")}
+    return [k for k in wanted if k in active]
 
 
 async def fetch_events(session: aiohttp.ClientSession, api_key: str, sports: list[str],
