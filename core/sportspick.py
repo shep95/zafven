@@ -43,6 +43,8 @@ class Pick:
     best_book: str
     ev: float               # expected value per unit staked (estimate)
     books: int
+    event_id: str = ""
+    sport_key: str = ""
 
     @property
     def has_edge(self) -> bool:
@@ -109,7 +111,8 @@ def evaluate_event(event: dict, now: datetime | None = None) -> list[Pick]:
             sport=event.get("sport_title") or event.get("sport_key", ""),
             home=event.get("home_team", ""), away=event.get("away_team", ""),
             commence=start, selection=name, fair_prob=p, best_odds=price,
-            best_book=book, ev=p * price - 1.0, books=books))
+            best_book=book, ev=p * price - 1.0, books=books,
+            event_id=event.get("id", ""), sport_key=event.get("sport_key", "")))
     return picks
 
 
@@ -145,3 +148,43 @@ async def fetch_events(session: aiohttp.ClientSession, api_key: str, sports: lis
         except (aiohttp.ClientError, TimeoutError) as exc:
             log.info("odds api %s failed: %s", sport, exc)
     return events
+
+
+def find_event(events: list[dict], query: str, now: datetime | None = None) -> dict | None:
+    """The soonest upcoming event whose home or away team matches `query`."""
+    now = now or datetime.now(timezone.utc)
+    q = query.strip().lower()
+    if not q:
+        return None
+    hits = []
+    for e in events:
+        teams = f"{e.get('home_team', '')} | {e.get('away_team', '')}".lower()
+        if q not in teams:
+            continue
+        try:
+            start = datetime.fromisoformat(e["commence_time"].replace("Z", "+00:00"))
+        except (KeyError, ValueError, AttributeError):
+            continue
+        if start > now:
+            hits.append((start, e))
+    return min(hits, key=lambda h: h[0])[1] if hits else None
+
+
+async def fetch_event_odds(session: aiohttp.ClientSession, api_key: str, sport_key: str,
+                           event_id: str, region: str = "us") -> dict | None:
+    """Moneyline + spread + total for ONE game (costs markets x regions credits)."""
+    url = f"{API_BASE}/sports/{sport_key}/events/{event_id}/odds"
+    params = {"apiKey": api_key, "regions": region, "markets": "h2h,spreads,totals",
+              "oddsFormat": "decimal", "dateFormat": "iso"}
+    try:
+        async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=20)) as r:
+            if r.status == 401:
+                raise PermissionError("the odds api rejected the key (401)")
+            if r.status != 200:
+                log.info("odds api event %s -> %s", event_id, r.status)
+                return None
+            data = await r.json()
+            return data if isinstance(data, dict) else None
+    except (aiohttp.ClientError, TimeoutError) as exc:
+        log.info("odds api event %s failed: %s", event_id, exc)
+        return None

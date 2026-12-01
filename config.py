@@ -230,8 +230,16 @@ def validate() -> list[str]:
     problems = []
     if not TOKEN:
         problems.append("DISCORD_TOKEN is not set.")
-    if not MISTRAL_API_KEY:
-        problems.append("MISTRAL_API_KEY is not set (Mistral powers Zafven's brain).")
     if len(set([TOKEN, *VOICE_BOT_TOKENS])) != len([TOKEN, *VOICE_BOT_TOKENS]):
         problems.append("Use distinct bot accounts/tokens for VOICE_BOT_TOKENS; do not repeat DISCORD_TOKEN.")
     return problems
+
+
+def warnings() -> list[str]:
+    """Non-fatal gaps: the bot still starts, but some features stay off."""
+    notes = []
+    if not MISTRAL_API_KEY:
+        notes.append("MISTRAL_API_KEY is not set — AI chat, readings and writing features will "
+                     "answer that the brain is offline. Music, quotes, sports picks, search, "
+                     "owner tools and logging still work.")
+    return notes

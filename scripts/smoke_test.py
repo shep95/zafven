@@ -920,5 +920,86 @@ class CleanupBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["messages"][0]["content"].count("[UNCENSORED ACTIVE]"), 1)
 
 
+class AvaSportsTests(unittest.TestCase):
+    """Ava sports-betting: cross-book read of one game (no network)."""
+
+    HOME, AWAY = "Kansas City Chiefs", "Denver Broncos"
+
+    @staticmethod
+    def _dec(a: int) -> float:
+        return 1 + a / 100 if a > 0 else 1 + 100 / abs(a)
+
+    def _book(self, key, ml_home, ml_away, spread=-10.5, sp_juice=-110, total=44.5, over=-110, under=-110):
+        d = self._dec
+        return {"key": key, "title": key, "markets": [
+            {"key": "h2h", "outcomes": [{"name": self.HOME, "price": d(ml_home)},
+                                        {"name": self.AWAY, "price": d(ml_away)}]},
+            {"key": "spreads", "outcomes": [{"name": self.HOME, "price": d(sp_juice), "point": spread},
+                                            {"name": self.AWAY, "price": d(-110), "point": -spread}]},
+            {"key": "totals", "outcomes": [{"name": "Over", "price": d(over), "point": total},
+                                           {"name": "Under", "price": d(under), "point": total}]}]}
+
+    def _event(self, books, sport="americanfootball_nfl"):
+        from datetime import datetime, timedelta, timezone
+        start = (datetime.now(timezone.utc) + timedelta(hours=20)).isoformat().replace("+00:00", "Z")
+        return {"id": "g1", "sport_key": sport, "sport_title": "NFL", "commence_time": start,
+                "home_team": self.HOME, "away_team": self.AWAY, "bookmakers": books}
+
+    def test_needs_two_books(self) -> None:
+        from core import ava
+        self.assertIsNone(ava.analyze(self._event([self._book("draftkings", -200, 170)])))
+
+    def test_sharp_books_stronger_than_retail_is_reported(self) -> None:
+        from core import ava
+        ev = self._event([self._book("draftkings", -370, 300), self._book("fanduel", -375, 300),
+                          self._book("betmgm", -370, 295), self._book("pinnacle", -430, 360),
+                          self._book("lowvig", -425, 355)])
+        r = ava.analyze(ev)
+        self.assertEqual(r.winner, self.HOME)
+        self.assertTrue(any("sharper ML" in i for i in r.ml_insights))
+        self.assertTrue(any("sharp books price the winner stronger" in c for c in r.confidence_reasons))
+        self.assertTrue(1 <= r.confidence <= 99)
+
+    def test_spread_ml_discrepancy_gives_cover_angle(self) -> None:
+        from core import ava
+        # -14 in the NFL implies ~85% to win, but the ML only says ~67%
+        books = [self._book(k, -200, 170, spread=-14) for k in ("draftkings", "fanduel", "betmgm", "pinnacle")]
+        r = ava.analyze(self._event(books))
+        self.assertIn("covers", r.sharp_angle)
+        self.assertIn(self.AWAY, r.sharp_angle)
+
+    def test_movement_measured_from_baseline(self) -> None:
+        from core import ava
+        before = self._event([self._book(k, -300, 250) for k in ("draftkings", "fanduel", "pinnacle")])
+        baseline = ava.snapshot(before)
+        after = self._event([self._book(k, -400, 320) for k in ("draftkings", "fanduel", "pinnacle")])
+        r = ava.analyze(after, baseline)
+        self.assertTrue(any("confidence rising" in i for i in r.ml_insights))
+        # merge keeps the first observation
+        later = ava.merge_baseline(baseline, ava.snapshot(after))
+        self.assertEqual(later["ml"], baseline["ml"])
+
+    def test_total_juice_skew_and_unconnected_data_are_honest(self) -> None:
+        from core import ava
+        books = [self._book(k, -150, 130, over=-125, under=105) for k in ("draftkings", "fanduel", "pinnacle")]
+        r = ava.analyze(self._event(books))
+        self.assertTrue(any("shading the over" in i for i in r.total_insights))
+        self.assertTrue(any("not computed" in n for n in r.not_connected))
+
+    def test_embed_fits_discord_limits(self) -> None:
+        from core import ava
+        from cogs.sports_cog import _embed
+        books = [self._book(f"book{i}", -150 - i, 130 + i) for i in range(14)]
+        e = _embed(ava.analyze(self._event(books)))
+        self.assertLessEqual(len(e), 6000)
+        self.assertIn("…and", e.description)
+
+    def test_find_event_by_team(self) -> None:
+        from core import sportspick
+        ev = self._event([])
+        self.assertIs(sportspick.find_event([ev], "broncos"), ev)
+        self.assertIsNone(sportspick.find_event([ev], "lakers"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

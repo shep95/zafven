@@ -171,6 +171,9 @@ class ModelGateway:
             "TTS. add a TTS provider (config.TTS_*) to enable spoken voice.")
 
     async def _post_with_retry(self, payload: dict, attempts: int = 3) -> str:
+        if not self._api_key:
+            # Don't burn retries on a guaranteed 401 — say plainly what's missing.
+            raise GatewayError("the brain is offline: MISTRAL_API_KEY is not set on the host.")
         url = f"{self._base_url}/chat/completions"
         last_err: Exception | None = None
         for attempt in range(1, attempts + 1):

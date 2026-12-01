@@ -178,6 +178,8 @@ async def main() -> None:
     if problems:
         raise SystemExit("Configuration errors:\n  - " + "\n  - ".join(problems)
                          + "\nCopy .env.example to .env (or set Railway Variables) and fill them in.")
+    for note in config.warnings():
+        log.warning(note)
     async with AsyncExitStack() as stack:
         bot = await stack.enter_async_context(Zafven())
         primary_task = asyncio.create_task(bot.start(config.TOKEN))
