@@ -241,6 +241,13 @@ SPORTS_PICK_SPORTS: list[str] = _csv(
     "americanfootball_nfl,basketball_nba,baseball_mlb,icehockey_nhl,"
     "americanfootball_ncaaf,basketball_ncaab,soccer_epl,mma_mixed_martial_arts")
 
+# ── /import social mirroring (owner only) ────────────────────────────────
+# X/Twitter needs a paid-tier X API bearer token to read timelines; Bluesky,
+# Mastodon, RSS work without keys; YouTube full history uses YOUTUBE_API_KEY.
+X_BEARER_TOKEN: str = os.getenv("X_BEARER_TOKEN", "").strip()
+IMPORT_POLL_MINUTES: int = _int("IMPORT_POLL_MINUTES", 10)
+IMPORT_MAX_HISTORY: int = _int("IMPORT_MAX_HISTORY", 2000)
+
 # ── Personal safety companion (check-ins + SOS; no recording) ────────────
 SAFETY_ENABLED: bool = os.getenv("SAFETY_ENABLED", "true").strip().lower() in {"1", "true", "yes"}
 # Optional channel name where SOS/overdue alerts are ALSO posted (blank = DM only).

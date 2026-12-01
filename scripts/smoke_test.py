@@ -742,5 +742,49 @@ class SportsPickTests(unittest.TestCase):
         self.assertEqual(mk(1.5).american, "-200")
 
 
+class SocialImportTests(unittest.TestCase):
+    def test_detects_supported_platforms(self) -> None:
+        from core import social_import as si
+        self.assertEqual(si.detect("https://bsky.app/profile/asher.bsky.social").platform, "bluesky")
+        self.assertEqual(si.detect("mastodon.social/@asher").handle, "asher@mastodon.social")
+        self.assertEqual(si.detect("https://x.com/asher_newton").handle, "asher_newton")
+        self.assertEqual(si.detect("youtube.com/@asherin").handle, "@asherin")
+        self.assertEqual(si.detect("https://www.youtube.com/channel/UCabc123").handle, "UCabc123")
+        self.assertEqual(si.detect("https://example.substack.com/feed").platform, "rss")
+
+    def test_refuses_unsupported_with_reason(self) -> None:
+        from core import social_import as si
+        for link in ("https://instagram.com/x", "https://www.tiktok.com/@x",
+                     "https://x.com/i/spaces/1abc"):
+            with self.assertRaises(si.ImportError_):
+                si.detect(link)
+
+    def test_parses_rss_and_atom(self) -> None:
+        from core import social_import as si
+        rss = ("<rss><channel><title>Blog</title><item><title>Hi</title><link>https://b/1</link>"
+               "<guid>1</guid><description>&lt;p&gt;body&lt;/p&gt;</description>"
+               "<pubDate>Mon, 01 Dec 2025 10:00:00 GMT</pubDate></item></channel></rss>")
+        src = si.Source("rss", "u", "u")
+        posts = si.parse_feed(rss, src, 10)
+        self.assertEqual(posts[0].url, "https://b/1"); self.assertIn("body", posts[0].text)
+        self.assertEqual(src.display, "Blog")
+        atom = ('<feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">'
+                '<title>Chan</title><entry><id>yt:1</id><title>Vid</title>'
+                '<link href="https://www.youtube.com/watch?v=1"/><published>2025-12-01T00:00:00Z</published>'
+                '<media:group><media:thumbnail url="https://i/1.jpg"/></media:group></entry></feed>')
+        posts = si.parse_feed(atom, si.Source("rss", "u", "u"), 10)
+        self.assertEqual(posts[0].media, ["https://i/1.jpg"])
+        self.assertTrue(posts[0].video_url)
+
+    def test_render_makes_gallery(self) -> None:
+        from core import social_import as si
+        from cogs.import_cog import _render
+        post = si.Post("1", "https://bsky.app/p/1", "hello", None,
+                       ["https://i/a", "https://i/b", "https://i/c"])
+        content, embeds = _render(post, "Asher", "bluesky")
+        self.assertEqual(len(embeds), 3)
+        self.assertTrue(all(e.url == "https://bsky.app/p/1" for e in embeds))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
