@@ -559,5 +559,26 @@ class EntrapmentTests(unittest.TestCase):
         self.assertTrue(entrapment.advice(f.tactic))
 
 
+class SearchMatchTests(unittest.TestCase):
+    def _msg(self, content="", author_id=1, files=(), bot=False):
+        m = MagicMock(); m.content = content; m.author.id = author_id; m.author.bot = bot
+        atts = []
+        for f in files:
+            a = MagicMock(); a.filename = f; atts.append(a)
+        m.attachments = atts
+        return m
+
+    def test_keyword_person_and_file_filters(self) -> None:
+        from cogs.search_cog import _matches
+        alice = MagicMock(); alice.id = 1
+        self.assertTrue(_matches(self._msg("project alpha notes"), ["alpha"], None, False, ""))
+        self.assertFalse(_matches(self._msg("project beta"), ["alpha"], None, False, ""))
+        self.assertTrue(_matches(self._msg("hi", author_id=1), [], alice, False, ""))
+        self.assertFalse(_matches(self._msg("hi", author_id=2), [], alice, False, ""))
+        self.assertTrue(_matches(self._msg("", files=["plan.pdf"]), [], None, False, ".pdf"))
+        self.assertFalse(_matches(self._msg("", files=["pic.png"]), [], None, False, ".pdf"))
+        self.assertFalse(_matches(self._msg("alpha", bot=True), ["alpha"], None, False, ""))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
