@@ -6,8 +6,8 @@ through FFmpeg, and queues anything you add while a track is playing. `/skip`,
 round it out.
 
 Runtime needs: FFmpeg + PyNaCl (already required for voice) and `yt-dlp`.
-Note: this shares the one voice client with `/vc` TTS — if speak-mode is on it can
-talk over the music, so use `/vc speak off` (or a music-only bot) for pure playback.
+This shares one voice client with `/vc` TTS. Automatic chat speech is suppressed
+during music; explicit `/say` can interrupt playback.
 """
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from discord.ext import commands
 
 import config
 from core import music, store
+from core.voice_pool import VoicePool, voice_command, voice_connection
 
 log = logging.getLogger("zafven.music")
 
@@ -70,7 +71,7 @@ _FAIL_BACKOFF_MAX = 300.0
 class MusicCog(commands.Cog):
     defaultmusic = app_commands.Group(
         name="defaultmusic",
-        description="Server-owner default music playlist controls.",
+        description="Server default music playlist controls.",
         guild_only=True,
     )
     playlist = app_commands.Group(
@@ -84,7 +85,29 @@ class MusicCog(commands.Cog):
         self._states: dict[int, _GuildState] = {}
         self._rejoin_hist: dict[int, list[float]] = {}  # guild_id -> recent rejoin attempt times
         self._restored = False                          # on_ready runs the restore once
+        self._restoring_all = True
+        self._restore_ready: set[int] = set()
         self._share_requests: dict[tuple[int, int], tuple[int, list[str]]] = {}
+        pool = getattr(bot, "voice_pool", None)
+        if isinstance(pool, VoicePool) and bot is not pool.primary:
+            primary_music = pool.primary.get_cog("MusicCog")
+            if primary_music is not None:
+                self._share_requests = primary_music._share_requests
+
+
+    async def _store(self, guild):
+        pool = getattr(self.bot, "voice_pool", None)
+        if isinstance(pool, VoicePool):
+            primary_guild = pool.primary.get_guild(guild.id)
+            if primary_guild is None and self.bot is not pool.primary:
+                raise RuntimeError("The primary Zafven account must be in this server.")
+            guild = primary_guild or guild
+        return await store.get_store(guild)
+
+    def _session_namespace(self, namespace):
+        if getattr(self.bot, "voice_worker", False) is True:
+            return f"{namespace}_{self.bot.user.id}"
+        return namespace
 
     def _state(self, guild_id: int) -> _GuildState:
         return self._states.setdefault(guild_id, _GuildState())
@@ -94,30 +117,7 @@ class MusicCog(commands.Cog):
         st = self._states.get(guild_id)
         return bool(st and (st.current is not None or st.queue))
 
-    def _can_control(self, interaction: discord.Interaction, *, allow_requester: bool = False) -> bool:
-        """DJ gate: with MUSIC_DJ_ROLE set, only DJs/mods (or, optionally, the
-        requester of the current song) may run control commands. Blank = open."""
-        dj = config.MUSIC_DJ_ROLE.strip()
-        if not dj:
-            return True
-        member = interaction.user
-        if isinstance(member, discord.Member):
-            perms = member.guild_permissions
-            if perms.manage_guild or perms.manage_channels:
-                return True
-            if any(r.name.lower() == dj.lower() for r in member.roles):
-                return True
-        if allow_requester:
-            st = self._states.get(interaction.guild.id)
-            if st and st.current and st.current.requester_id == member.id:
-                return True
-        return False
-
-    async def _deny(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_message(
-            f"🎧 that's DJ-only — you need the **{config.MUSIC_DJ_ROLE}** role (or mod perms).",
-            ephemeral=True)
-
+    @voice_connection
     async def _connect(self, interaction: discord.Interaction):
         """Join the caller's voice channel (or move to it). Returns (vc, error)."""
         voice = getattr(interaction.user, "voice", None)
@@ -341,8 +341,7 @@ class MusicCog(commands.Cog):
         # /playlist or /defaultmusic start) so your song doesn't get stuck repeating.
         state.loop_mode = "off"
 
-        track, reason = await music.resolve(query.strip(), requester=interaction.user.display_name,
-                                            requester_id=interaction.user.id)
+        track, reason = await music.resolve(query.strip(), requester=interaction.user.display_name)
         if track is None:
             await interaction.followup.send(f"❌ {music.friendly_error(reason)}")
             return
@@ -368,28 +367,25 @@ class MusicCog(commands.Cog):
             f"➕ queued **{track.title}** ({music.fmt_duration(track.duration)}) — {where}.")
 
     async def _load_default_queries(self, guild: discord.Guild) -> list[str]:
-        s = await store.get_store(guild)
+        s = await self._store(guild)
         data = s.get(_NS_DEFAULT_PLAYLIST, {}) or {}
         return [str(q) for q in data.get("queries", []) if str(q).strip()]
 
     async def _save_default_queries(self, guild: discord.Guild, queries: list[str]) -> None:
-        s = await store.get_store(guild)
+        s = await self._store(guild)
         await s.set(_NS_DEFAULT_PLAYLIST, {"queries": queries})
 
     async def _load_user_queries(self, guild: discord.Guild, user_id: int) -> list[str]:
-        s = await store.get_store(guild)
+        s = await self._store(guild)
         data = s.get(_NS_USER_PLAYLISTS, {}) or {}
         mine = data.get(str(user_id), {}) or {}
         return [str(q) for q in mine.get("queries", []) if str(q).strip()]
 
     async def _save_user_queries(self, guild: discord.Guild, user_id: int, queries: list[str]) -> None:
-        s = await store.get_store(guild)
+        s = await self._store(guild)
         data = dict(s.get(_NS_USER_PLAYLISTS, {}) or {})
         data[str(user_id)] = {"queries": queries}
         await s.set(_NS_USER_PLAYLISTS, data)
-
-    def _is_server_owner(self, interaction: discord.Interaction) -> bool:
-        return bool(interaction.guild and interaction.user.id == interaction.guild.owner_id)
 
     async def _queue_queries(self, interaction: discord.Interaction, queries: list[str], label: str) -> None:
         if not queries:
@@ -407,7 +403,6 @@ class MusicCog(commands.Cog):
             track, reason = await music.resolve(
                 query,
                 requester=interaction.user.display_name,
-                requester_id=interaction.user.id,
             )
             if track is None:
                 log.info("playlist item skipped (%s): %s", query, reason)
@@ -429,40 +424,33 @@ class MusicCog(commands.Cog):
     @app_commands.command(name="play", description="Play a song in your voice channel (YouTube link or search).")
     @app_commands.describe(query="A YouTube/URL link, or words to search for.")
     @app_commands.guild_only()
+    @voice_command
     async def play(self, interaction: discord.Interaction, query: str) -> None:
         await self._enqueue(interaction, query, front=False)
 
     @app_commands.command(name="playnext", description="Queue a song to play NEXT (jumps the line).")
     @app_commands.describe(query="A YouTube/URL link, or words to search for.")
     @app_commands.guild_only()
+    @voice_command
     async def playnext(self, interaction: discord.Interaction, query: str) -> None:
         await self._enqueue(interaction, query, front=True)
 
-    @defaultmusic.command(name="add", description="Server owner: add a query to the server default playlist.")
+    @defaultmusic.command(name="add", description="add a query to the server default playlist.")
     @app_commands.describe(query="A YouTube link or search query.")
     async def default_add(self, interaction: discord.Interaction, query: str) -> None:
-        if not self._is_server_owner(interaction):
-            await interaction.response.send_message("Only the server creator can set default music.", ephemeral=True)
-            return
         queries = await self._load_default_queries(interaction.guild)
         queries.append(query.strip())
         await self._save_default_queries(interaction.guild, queries)
         await interaction.response.send_message(f"Default music now has **{len(queries)}** queries.", ephemeral=True)
 
-    @defaultmusic.command(name="list", description="Server owner: list the server default playlist queries.")
+    @defaultmusic.command(name="list", description="list the server default playlist queries.")
     async def default_list(self, interaction: discord.Interaction) -> None:
-        if not self._is_server_owner(interaction):
-            await interaction.response.send_message("Only the server creator can view default music.", ephemeral=True)
-            return
         queries = await self._load_default_queries(interaction.guild)
         body = "\n".join(f"{i}. {q}" for i, q in enumerate(queries, 1)) or "No default music set."
         await interaction.response.send_message(body[:1900], ephemeral=True)
 
-    @defaultmusic.command(name="remove", description="Server owner: remove a default playlist query by number.")
+    @defaultmusic.command(name="remove", description="remove a default playlist query by number.")
     async def default_remove(self, interaction: discord.Interaction, position: int) -> None:
-        if not self._is_server_owner(interaction):
-            await interaction.response.send_message("Only the server creator can set default music.", ephemeral=True)
-            return
         queries = await self._load_default_queries(interaction.guild)
         if position < 1 or position > len(queries):
             await interaction.response.send_message("No default query at that position.", ephemeral=True)
@@ -471,15 +459,13 @@ class MusicCog(commands.Cog):
         await self._save_default_queries(interaction.guild, queries)
         await interaction.response.send_message(f"Removed `{gone}`.", ephemeral=True)
 
-    @defaultmusic.command(name="clear", description="Server owner: clear the server default playlist.")
+    @defaultmusic.command(name="clear", description="clear the server default playlist.")
     async def default_clear(self, interaction: discord.Interaction) -> None:
-        if not self._is_server_owner(interaction):
-            await interaction.response.send_message("Only the server creator can set default music.", ephemeral=True)
-            return
         await self._save_default_queries(interaction.guild, [])
         await interaction.response.send_message("Default music cleared.", ephemeral=True)
 
     @defaultmusic.command(name="start", description="Start the server default playlist on loop.")
+    @voice_command
     async def default_start(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(thinking=True)
         await self._queue_queries(interaction, await self._load_default_queries(interaction.guild),
@@ -515,6 +501,7 @@ class MusicCog(commands.Cog):
         await interaction.response.send_message("Your playlist is cleared.", ephemeral=True)
 
     @playlist.command(name="start", description="Start your playlist, or the server default if yours is empty.")
+    @voice_command
     async def playlist_start(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(thinking=True)
         queries = await self._load_user_queries(interaction.guild, interaction.user.id)
@@ -542,6 +529,7 @@ class MusicCog(commands.Cog):
         await interaction.response.send_message(f"Sent {member.display_name} a listen-together request.", ephemeral=True)
 
     @playlist.command(name="accept", description="Accept a pending shared-playlist request.")
+    @voice_command
     async def playlist_accept(self, interaction: discord.Interaction) -> None:
         pending = self._share_requests.pop((interaction.guild.id, interaction.user.id), None)
         if pending is None:
@@ -565,20 +553,16 @@ class MusicCog(commands.Cog):
         app_commands.Choice(name="queue (repeat the whole queue)", value="queue"),
     ])
     @app_commands.guild_only()
+    @voice_command
     async def loop(self, interaction: discord.Interaction, mode: app_commands.Choice[str]) -> None:
-        if not self._can_control(interaction):
-            await self._deny(interaction)
-            return
         self._state(interaction.guild.id).loop_mode = mode.value
         label = {"off": "off", "track": "🔂 repeating this song", "queue": "🔁 repeating the whole queue"}[mode.value]
         await interaction.response.send_message(f"loop: **{label}**.")
 
     @app_commands.command(name="shuffle", description="Shuffle the songs waiting in the queue.")
     @app_commands.guild_only()
+    @voice_command
     async def shuffle(self, interaction: discord.Interaction) -> None:
-        if not self._can_control(interaction):
-            await self._deny(interaction)
-            return
         import random
         state = self._state(interaction.guild.id)
         if len(state.queue) < 2:
@@ -592,10 +576,8 @@ class MusicCog(commands.Cog):
     @app_commands.command(name="remove", description="Remove a song from the queue by its position.")
     @app_commands.describe(position="The number shown in /queue.")
     @app_commands.guild_only()
+    @voice_command
     async def remove(self, interaction: discord.Interaction, position: int) -> None:
-        if not self._can_control(interaction):
-            await self._deny(interaction)
-            return
         state = self._state(interaction.guild.id)
         if position < 1 or position > len(state.queue):
             await interaction.response.send_message("no song at that position — check `/queue`.", ephemeral=True)
@@ -607,10 +589,8 @@ class MusicCog(commands.Cog):
 
     @app_commands.command(name="clearqueue", description="Clear the queue (keeps the current song playing).")
     @app_commands.guild_only()
+    @voice_command
     async def clear(self, interaction: discord.Interaction) -> None:
-        if not self._can_control(interaction):
-            await self._deny(interaction)
-            return
         state = self._state(interaction.guild.id)
         n = len(state.queue)
         state.queue.clear()
@@ -618,10 +598,8 @@ class MusicCog(commands.Cog):
 
     @app_commands.command(name="skip", description="Skip the current song.")
     @app_commands.guild_only()
+    @voice_command
     async def skip(self, interaction: discord.Interaction) -> None:
-        if not self._can_control(interaction, allow_requester=True):
-            await self._deny(interaction)
-            return
         vc = interaction.guild.voice_client
         if vc is None or not (vc.is_playing() or vc.is_paused()):
             await interaction.response.send_message("nothing is playing.", ephemeral=True)
@@ -632,10 +610,8 @@ class MusicCog(commands.Cog):
 
     @app_commands.command(name="restartmusic", description="Restart the current song from the beginning.")
     @app_commands.guild_only()
+    @voice_command
     async def restartmusic(self, interaction: discord.Interaction) -> None:
-        if not self._can_control(interaction, allow_requester=True):
-            await self._deny(interaction)
-            return
         state = self._state(interaction.guild.id)
         vc = interaction.guild.voice_client
         if vc is None or state.current is None or not (vc.is_playing() or vc.is_paused()):
@@ -648,10 +624,8 @@ class MusicCog(commands.Cog):
 
     @app_commands.command(name="pause", description="Pause playback.")
     @app_commands.guild_only()
+    @voice_command
     async def pause(self, interaction: discord.Interaction) -> None:
-        if not self._can_control(interaction):
-            await self._deny(interaction)
-            return
         vc = interaction.guild.voice_client
         if vc is None or not vc.is_playing():
             await interaction.response.send_message("nothing is playing.", ephemeral=True)
@@ -661,10 +635,8 @@ class MusicCog(commands.Cog):
 
     @app_commands.command(name="resume", description="Resume a paused song.")
     @app_commands.guild_only()
+    @voice_command
     async def resume(self, interaction: discord.Interaction) -> None:
-        if not self._can_control(interaction):
-            await self._deny(interaction)
-            return
         vc = interaction.guild.voice_client
         if vc is None or not vc.is_paused():
             await interaction.response.send_message("nothing is paused.", ephemeral=True)
@@ -675,10 +647,8 @@ class MusicCog(commands.Cog):
     @app_commands.command(name="volume", description="Set playback volume (0-200%).")
     @app_commands.describe(percent="Volume percent, 0-200. Default 100.")
     @app_commands.guild_only()
+    @voice_command
     async def volume(self, interaction: discord.Interaction, percent: int) -> None:
-        if not self._can_control(interaction):
-            await self._deny(interaction)
-            return
         percent = max(0, min(percent, 200))
         state = self._state(interaction.guild.id)
         state.volume = percent / 100
@@ -689,6 +659,7 @@ class MusicCog(commands.Cog):
 
     @app_commands.command(name="nowplaying", description="Show the current song.")
     @app_commands.guild_only()
+    @voice_command
     async def nowplaying(self, interaction: discord.Interaction) -> None:
         state = self._state(interaction.guild.id)
         if state.current is None:
@@ -698,6 +669,7 @@ class MusicCog(commands.Cog):
 
     @app_commands.command(name="queue", description="Show the song queue.")
     @app_commands.guild_only()
+    @voice_command
     async def queue(self, interaction: discord.Interaction) -> None:
         state = self._state(interaction.guild.id)
         if state.current is None and not state.queue:
@@ -719,10 +691,8 @@ class MusicCog(commands.Cog):
 
     @app_commands.command(name="stop", description="Stop the music, clear the queue, and leave the channel.")
     @app_commands.guild_only()
+    @voice_command
     async def stop(self, interaction: discord.Interaction) -> None:
-        if not self._can_control(interaction):
-            await self._deny(interaction)
-            return
         await interaction.response.defer()
         state = self._state(interaction.guild.id)
         state.queue.clear()
@@ -747,12 +717,10 @@ class MusicCog(commands.Cog):
     @app_commands.command(name="247", description="24/7 mode: keep the bot in the voice channel and rejoin after restarts.")
     @app_commands.describe(on="True to stay 24/7, False to turn it off.")
     @app_commands.guild_only()
+    @voice_command
     async def stay247(self, interaction: discord.Interaction, on: bool) -> None:
         if not config.MUSIC_247_ALLOWED:
             await interaction.response.send_message("24/7 mode is disabled on this server.", ephemeral=True)
-            return
-        if not self._can_control(interaction):
-            await self._deny(interaction)
             return
         # Connecting + the store write can take >3s — defer so we never miss the ack.
         await interaction.response.defer(thinking=True)
@@ -777,8 +745,8 @@ class MusicCog(commands.Cog):
     # ── 24/7 persistence + auto-rejoin ───────────────────────────────────
     async def _save_247(self, guild: discord.Guild, channel_id: int | None) -> None:
         try:
-            s = await store.get_store(guild)
-            await s.set(_NS_247, {"channel_id": channel_id} if channel_id else {})
+            s = await self._store(guild)
+            await s.set(self._session_namespace(_NS_247), {"channel_id": channel_id} if channel_id else {})
         except Exception:  # noqa: BLE001 — persistence is best-effort
             log.exception("failed to persist 24/7 state")
 
@@ -790,6 +758,7 @@ class MusicCog(commands.Cog):
         await self._save_247(guild, None)
         log.warning("24/7 disabled in %s: %s", guild.id, reason)
 
+    @voice_connection
     async def leave_and_reset(self, guild: discord.Guild) -> None:
         """Public: a DELIBERATE leave. Turn 24/7 off (so we don't rejoin), clear the
         queue, and disconnect. Called by /vc leave so 'leave' always means leave."""
@@ -814,6 +783,7 @@ class MusicCog(commands.Cog):
             except (discord.HTTPException, asyncio.TimeoutError):
                 pass
 
+    @voice_connection
     async def _rejoin(self, guild: discord.Guild) -> None:
         """Reconnect to the saved 24/7 channel, with loop protection."""
         import time
@@ -864,16 +834,25 @@ class MusicCog(commands.Cog):
         if self._restored:
             return
         self._restored = True
+        try:
+            await self._restore_voice_sessions()
+        finally:
+            self._restoring_all = False
+
+    async def _restore_voice_sessions(self):
         for guild in self.bot.guilds:
             try:
-                s = await store.get_store(guild)
-                cid = (s.get(_NS_247, {}) or {}).get("channel_id")
+                s = await self._store(guild)
+                cid = (s.get(self._session_namespace(_NS_247), {}) or {}).get("channel_id")
+                cid = int(cid) if cid else None
             except Exception:  # noqa: BLE001
                 cid = None
             if cid:
                 state = self._state(guild.id)
                 state.stay = True
                 state.home_channel_id = int(cid)
+            self._restore_ready.add(guild.id)
+            if cid:
                 await self._rejoin(guild)
 
     @commands.Cog.listener()

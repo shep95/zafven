@@ -196,7 +196,7 @@ def _extract(query: str) -> tuple[dict | None, str | None]:
     return None, last_err
 
 
-async def resolve(query: str, requester: str, requester_id: int = 0) -> tuple["Track | None", str | None]:
+async def resolve(query: str, requester: str) -> tuple["Track | None", str | None]:
     """Resolve a URL/search to a Track. Returns (track, None) or (None, reason)."""
     try:
         info, err = await asyncio.to_thread(_extract, query)
@@ -214,7 +214,6 @@ async def resolve(query: str, requester: str, requester_id: int = 0) -> tuple["T
         uploader=info.get("uploader") or info.get("channel") or "",
         thumbnail=info.get("thumbnail"),
         requester=requester,
-        requester_id=requester_id,
     ), None
 
 

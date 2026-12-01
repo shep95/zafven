@@ -30,9 +30,9 @@ def apply_uncensored(system_prompt: str) -> str:
 
 
 def persona_system_prompt(domain_brain: str) -> str:
-    """Compose the system prompt: uncensored + persona + guard + the domain brain."""
+    """Compose task context; the gateway adds the answer-style preference once."""
     persona = load("persona")
     guard = load("anti_spiral")
     domain = load(domain_brain)
     body = f"{persona}\n\n{guard}\n\n--- DOMAIN KNOWLEDGE: {domain_brain} ---\n{domain}"
-    return apply_uncensored(body)
+    return body

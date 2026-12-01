@@ -1,16 +1,16 @@
-# Discord library with voice support (PyNaCl). The experimental voice-*receive*
+# Discord library with voice support (PyNaCl + davey for DAVE E2EE). The voice-*receive*
 # extension was removed — it swapped in an unstable alpha voice client that hung
-# connections; speaking/music use the standard client, so any recent 2.x is fine.
-discord.py[voice]>=2.5
+# connections; speaking/music use the standard client with DAVE support (2.7+).
+discord.py[voice]>=2.7.1,<3
 # Crypto backend for the AEAD voice encryption modes.
 cryptography>=42.0
 python-dotenv>=1.0.0
 # Fetch YouTube transcripts for /learn knowledge reports.
 youtube-transcript-api>=0.6.2
-# aiohttp ships with discord.py and powers the Gemini gateway — pinned for clarity.
+# aiohttp ships with discord.py and powers the Mistral gateway — pinned for clarity.
 aiohttp>=3.9.0
 # Resolve YouTube / search queries to a streamable audio URL for the /play music
 # player. Keep it fresh — YouTube changes often and yt-dlp ships frequent fixes.
 yt-dlp>=2024.8.6
-# Render /quote images (Make-it-a-Quote style).
-Pillow>=10.0
+# Quote-card rendering (Asherin backgrounds), avatar masking, bounded image decoding.
+Pillow>=10.4.0

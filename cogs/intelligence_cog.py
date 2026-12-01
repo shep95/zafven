@@ -11,6 +11,8 @@ broken) when the intelligence layer is disabled.
 """
 from __future__ import annotations
 
+import io
+import json
 import logging
 import time
 
@@ -19,6 +21,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 import config
+from core.user_memory import memory as user_memory
 
 log = logging.getLogger("zafven.intel.cog")
 
@@ -91,18 +94,17 @@ class IntelligenceCog(commands.Cog):
     async def memory_off(self, interaction: discord.Interaction) -> None:
         await self._set_memory(interaction, False)
 
-    @memory.command(name="forget", description="Wipe everything Zafven remembers about you.")
+    @memory.command(name="export", description="Download your personal memory and preferences as a file.")
     @app_commands.guild_only()
-    async def memory_forget(self, interaction: discord.Interaction) -> None:
-        intel = self._intel()
-        if intel is None:
-            await interaction.response.send_message("the intelligence layer is off.", ephemeral=True)
-            return
-        gi = await intel.for_guild(interaction.guild)
-        cleared = await gi.memory.forget_user(interaction.user.id)
-        msg = ("done — i've wiped what i remembered about you. 🧹" if cleared
-               else "i didn't have anything stored about you.")
-        await interaction.response.send_message(msg, ephemeral=True)
+    async def memory_export(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        state = await user_memory.load(interaction.guild, interaction.user.id)
+        await interaction.followup.send(
+            content="your personal memory and preferences. `/forget` resets them; general message "
+                    "archives are separate.",
+            file=discord.File(io.BytesIO(json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8")),
+                              filename="my-zafven-memory.json"),
+            ephemeral=True)
 
     async def _set_memory(self, interaction: discord.Interaction, on: bool) -> None:
         intel = self._intel()
@@ -177,7 +179,7 @@ class IntelligenceCog(commands.Cog):
                 "`PROVIDER_USER_KEYS_ENABLED=true`.", ephemeral=True)
             return
         gi = await intel.for_guild(interaction.guild)
-        await gi.credentials.set_credential("gemini", api_key, model)
+        await gi.credentials.set_credential("mistral", api_key, model)
         intel.invalidate_guild(interaction.guild.id)  # rebuild provider with the new key
         await interaction.response.send_message(
             "saved. this server now uses its own key. it's stored privately and never "
