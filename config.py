@@ -174,11 +174,12 @@ INVITE_LOG_CHANNEL: str = os.getenv("INVITE_LOG_CHANNEL", "invite-log").strip()
 LISTEN_ENABLED: bool = os.getenv("LISTEN_ENABLED", "true").strip().lower() in {"1", "true", "yes"}
 
 # ── Ava sports-betting (daily game read) ─────────────────────────────────
-# Real odds from The Odds API (https://the-odds-api.com). Off until ODDS_API_KEY is
-# set. Every day at SPORTS_PICK_TIME in SPORTS_PICK_TZ (default 12:00 PM Eastern,
-# daylight-saving aware) Ava looks at the major sports in season, picks the day's
-# best game from whichever sport has it, and posts one read per server to
+# Ava runs on Mistral (the aureon skill): she reads today's real slate from ESPN's
+# public scoreboard (no key) and makes the call. Every day at SPORTS_PICK_TIME in
+# SPORTS_PICK_TZ (default 12:00 PM Eastern, daylight-saving aware) she picks the
+# sport/game of the day across the major leagues and posts one read per server to
 # SPORTS_PICKS_CHANNEL (falls back to any channel with "bet" in its name).
+# ODDS_API_KEY is OPTIONAL — set it to switch to the multi-book comparison engine.
 ODDS_API_KEY: str = os.getenv("ODDS_API_KEY", "").strip()
 SPORTS_PICKS_ENABLED: bool = os.getenv("SPORTS_PICKS_ENABLED", "true").strip().lower() in {"1", "true", "yes"}
 SPORTS_PICKS_CHANNEL: str = os.getenv("SPORTS_PICKS_CHANNEL", "sports-betting").strip()

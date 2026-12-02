@@ -5,6 +5,7 @@ import asyncio
 import re
 import sys
 import types
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1114,6 +1115,119 @@ class ClearEverythingTests(unittest.IsolatedAsyncioTestCase):
             await OwnerCog.clear.callback(cog, i, channel=ch, everything=True)
             self.assertNotIn("view", i.response.send_message.call_args.kwargs)
             ch.clone.assert_not_awaited()
+
+
+class AvaMindTests(unittest.IsolatedAsyncioTestCase):
+    """Ava without an odds key: ESPN's real slate + Mistral (aureon) making the call."""
+
+    @staticmethod
+    def _espn_event(eid, home, away, hours=5, layout="current", state="pre"):
+        from datetime import datetime, timedelta, timezone
+        start = (datetime.now(timezone.utc) + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%MZ")
+        comp = {"competitors": [
+            {"homeAway": "home", "team": {"displayName": home, "abbreviation": home[:3].upper()},
+             "records": [{"name": "overall", "type": "total", "summary": "12-4"},
+                         {"name": "Home", "type": "home", "summary": "7-1"}]},
+            {"homeAway": "away", "team": {"displayName": away, "abbreviation": away[:3].upper()},
+             "records": [{"name": "overall", "type": "total", "summary": "8-8"},
+                         {"name": "Road", "type": "road", "summary": "3-5"}]}],
+            "venue": {"fullName": "Arena", "indoor": True}}
+        if layout == "current":
+            comp["odds"] = [{"provider": {"name": "ESPN BET"}, "details": "HOM -4.5",
+                             "moneyline": {"home": {"open": {"odds": "-160"}, "close": {"odds": "-185"}},
+                                           "away": {"open": {"odds": "+135"}, "close": {"odds": "+155"}}},
+                             "pointSpread": {"home": {"open": {"line": "-3.5"}, "close": {"line": "-4.5"}},
+                                             "away": {"open": {"line": "+3.5"}, "close": {"line": "+4.5"}}},
+                             "total": {"over": {"open": {"line": "o221.5"}, "close": {"line": "o224.5"}}}}]
+        elif layout == "legacy":
+            comp["odds"] = [{"provider": {"name": "ESPN BET"}, "details": "HOM -4.5", "spread": -4.5,
+                             "overUnder": 224.5, "homeTeamOdds": {"moneyLine": -185},
+                             "awayTeamOdds": {"moneyLine": 155}}]
+        return {"id": eid, "date": start, "status": {"type": {"state": state}}, "competitions": [comp]}
+
+    def test_parses_current_layout_with_opening_lines(self) -> None:
+        from core import espn
+        g = espn.parse_event(self._espn_event("1", "Home Hawks", "Away Owls"), "nba", "NBA")
+        self.assertEqual((g.home.ml_open, g.home.ml_now, g.away.ml_now), (-160, -185, 155))
+        self.assertEqual((g.home.spread_open, g.home.spread_now), (-3.5, -4.5))
+        self.assertEqual((g.total_open, g.total_now), (221.5, 224.5))
+        self.assertEqual((g.home.record, g.home.split, g.away.split), ("12-4", "7-1", "3-5"))
+        text = espn.describe(g)
+        self.assertIn("-160 (open) → -185 (now)", text)
+        self.assertIn("single book", text)
+
+    def test_parses_legacy_layout_and_skips_started_games(self) -> None:
+        from core import espn
+        g = espn.parse_event(self._espn_event("2", "Home Hawks", "Away Owls", layout="legacy"), "nba", "NBA")
+        self.assertEqual((g.home.ml_now, g.away.ml_now, g.home.spread_now, g.total_now), (-185, 155, -4.5, 224.5))
+        self.assertIsNone(espn.parse_event(self._espn_event("3", "A", "B", state="in"), "nba", "NBA"))
+        bare = espn.parse_event(self._espn_event("4", "A", "B", layout="none"), "nba", "NBA")
+        self.assertFalse(bare.has_odds)
+
+    def _games(self):
+        from core import espn
+        return [espn.parse_event(self._espn_event(str(i), f"Home{i}", f"Away{i}", hours=3 + i), lg, lg.upper())
+                for i, lg in enumerate(["nba", "nba", "nba", "nhl", "ncaab"])]
+
+    def test_slate_interleaves_leagues(self) -> None:
+        from core import ava_mind
+        slate = ava_mind.build_slate(self._games())
+        self.assertEqual([g.league for g in slate[:3]], ["nba", "nhl", "ncaab"])
+
+    async def test_mistral_read_is_validated_against_real_data(self) -> None:
+        from core import ava_mind
+        games = self._games()
+        good = json.dumps({"game_id": "3", "sport_reason": "cleanest read on the board",
+                           "winner": "Home3", "confidence": 71, "confidence_reason": "home split + line moving",
+                           "aureon_win_prob": 66, "projected_total": 226,
+                           "moneyline_insight": "favorite shortened — likely sharp money",
+                           "spread_insight": "-3.5 to -4.5", "total_insight": "up 3",
+                           "sharp_angle": "Home3 ML before it moves again"})
+        gateway = MagicMock()
+        gateway.narrate = AsyncMock(side_effect=["here's my read: {\"game_id\": \"999\"}", good])
+        read = await ava_mind.read_slate(gateway, games)
+        self.assertEqual(gateway.narrate.await_count, 2)          # first (invented game) rejected
+        self.assertEqual((read.game.id, read.winner, read.confidence, read.aureon_prob), ("3", "Home3", 71, 66))
+        self.assertAlmostEqual(read.market_prob, 0.6234, places=3)  # computed from -185/+155, not the model
+        system = gateway.narrate.call_args.args[0]
+        self.assertIn("aureon", system.lower())
+        self.assertIn("never invent odds", system)
+
+    async def test_bad_reads_fail_honestly(self) -> None:
+        from core import ava_mind
+        from core.model_gateway import GatewayError
+        gateway = MagicMock()
+        gateway.narrate = AsyncMock(return_value=json.dumps(
+            {"game_id": "0", "winner": "Somebody Else", "confidence": 80}))
+        with self.assertRaises(GatewayError):
+            await ava_mind.read_slate(gateway, self._games())
+
+    async def test_cog_posts_real_lines_with_avas_read(self) -> None:
+        from core import ava_mind
+        from cogs import sports_cog
+        games = self._games()
+        read = ava_mind.validate({"game_id": "0", "winner": "Home0", "confidence": 64,
+                                  "confidence_reason": "r", "aureon_win_prob": 60,
+                                  "sharp_angle": "angle"}, games)
+        bot = MagicMock()
+        cog = sports_cog.SportsCog.__new__(sports_cog.SportsCog)
+        cog.bot = bot
+        with patch("cogs.sports_cog.espn.fetch_slate", AsyncMock(return_value=games)), \
+             patch("cogs.sports_cog.ava_mind.read_slate", AsyncMock(return_value=read)), \
+             patch("config.ODDS_API_KEY", ""):
+            embed, why = await cog._make_read()
+        self.assertEqual(why, "")
+        text = embed.description + " ".join(f.value for f in embed.fields)
+        self.assertIn("-160 → -185", text)                      # real ESPN line movement
+        self.assertIn("aureon's derived win probability: **60%**", text)
+        self.assertIn("ESPN", embed.footer.text)
+
+    def test_needs_mistral_without_an_odds_key(self) -> None:
+        from cogs.sports_cog import SportsCog
+        with patch("config.ODDS_API_KEY", ""), patch("config.MISTRAL_API_KEY", ""):
+            self.assertIn("MISTRAL_API_KEY", SportsCog.available())
+        with patch("config.ODDS_API_KEY", ""), patch("config.MISTRAL_API_KEY", "set"):
+            self.assertEqual(SportsCog.available(), "")
 
 
 if __name__ == "__main__":

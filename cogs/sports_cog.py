@@ -1,23 +1,21 @@
-"""Ava sports-betting — one sharp-style game read a day, posted to the betting channel.
+"""Ava sports-betting — one game read a day, posted to the betting channel.
 
-Daily at 12:00 PM Eastern (SPORTS_PICK_TIME / SPORTS_PICK_TZ, daylight-saving aware):
-  1. check which major sports are in season today (free) and scan their moneylines
-     (1 credit per in-season sport),
-  2. choose today's game with the best expected-value price — that game's sport is
-     the "sport of the day" (core/sportspick.py); if nothing starts today, the next
-     36 hours are used instead,
-  3. pull moneyline + spread + total for just that game from every book,
-  4. run the Ava analysis (core/ava.py): cross-book comparison, sharp vs retail,
-     line movement, spread/ML discrepancy, total skew → winner, numeric confidence
-     and one sharp angle,
-  5. post it to the betting channel in every server (once per server per day).
+Daily at 12:00 PM Eastern (SPORTS_PICK_TIME / SPORTS_PICK_TZ, daylight-saving aware),
+once per server per day. `/sportspick` runs it on demand; `/sportspick team:<name>`
+reads that team's next game.
 
-`/sportspick` runs it on demand; `/sportspick team:<name>` reads a specific game.
-Line movement is measured from the first time the bot saw each game's lines (kept
-in the home server's data store), so it appears from the second look onward.
+Default — no odds key needed (Ava's mind):
+  1. pull today's real slate from ESPN's public scoreboard for every major league
+     (games, lines from ESPN's odds partner incl. where they opened, team records),
+  2. hand it to Mistral running the Aureon skill + the Ava method (core/ava_mind.py),
+     which picks the sport/game of the day and returns winner, confidence, Aureon's
+     own fundamentals-only win probability, projected total, insights, sharp angle,
+  3. validate the reply against the real data, render the real lines ourselves, post.
 
-It is an estimate from market prices, never a guarantee, and every post says so.
-Needs ODDS_API_KEY (https://the-odds-api.com); without it the feature stays off.
+Optional upgrade — ODDS_API_KEY set: the multi-book engine (core/sportspick.py +
+core/ava.py) compares every sportsbook, sharp vs retail, with measured movement.
+
+Always an estimate, never a guarantee, and every post says so.
 """
 from __future__ import annotations
 
@@ -31,7 +29,8 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 import config
-from core import ava, sportspick, store as store_mod
+from core import ava, ava_mind, espn, sportspick, store as store_mod
+from core.model_gateway import GatewayError
 
 log = logging.getLogger("zafven.sports")
 
@@ -108,10 +107,58 @@ def _embed(r: ava.AvaReport) -> discord.Embed:
     return embed
 
 
+def _ml(v: int | None) -> str:
+    return "n/a" if v is None else (f"+{v}" if v > 0 else str(v))
+
+
+def _moved(open_v, now_v, fmt) -> str:
+    return f"{fmt(open_v)} → {fmt(now_v)}" if open_v is not None and open_v != now_v else fmt(now_v)
+
+
+def _mind_embed(r: ava_mind.AvaRead) -> discord.Embed:
+    """Ava's read: real lines rendered from ESPN data + Ava's (Mistral/Aureon) analysis."""
+    g = r.game
+    when = f"<t:{int(g.start.timestamp())}:F>"
+    pt = lambda v: "n/a" if v is None else f"{v:+g}"          # noqa: E731
+    desc = (f"**sport of the day: {g.league_name}**" + (f" — {r.sport_reason}" if r.sport_reason else "")
+            + f"\n**GAME: {g.away.name} @ {g.home.name}**\n{when}")
+    if g.away.record or g.home.record:
+        desc += f"\nrecords: {g.away.name} {g.away.record or 'n/a'} · {g.home.name} {g.home.record or 'n/a'}"
+    embed = discord.Embed(title="📊 ava sports-betting", description=_clip(desc, 3900),
+                          color=discord.Color.gold())
+    book = g.provider or "posted line"
+    ml = (f"- {book}: {g.away.name} {_moved(g.away.ml_open, g.away.ml_now, _ml)}, "
+          f"{g.home.name} {_moved(g.home.ml_open, g.home.ml_now, _ml)}")
+    if r.market_prob is not None:
+        ml += f"\n- market (no-vig): {r.winner} {r.market_prob * 100:.1f}%"
+    embed.add_field(name="moneyline", value=_clip(f"{ml}\n→ {r.ml_insight}", 1024), inline=False)
+    if g.home.spread_now is not None:
+        sp = (f"- {book}: {g.away.name} {_moved(g.away.spread_open, g.away.spread_now, pt)}, "
+              f"{g.home.name} {_moved(g.home.spread_open, g.home.spread_now, pt)}")
+        embed.add_field(name="spread", value=_clip(f"{sp}\n→ {r.spread_insight}", 1024), inline=False)
+    if g.total_now is not None:
+        tot = f"- {book}: {_moved(g.total_open, g.total_now, lambda v: f'{v:g}')}"
+        if r.projected_total is not None:
+            tot += f"\n- aureon's projected total: {r.projected_total:g}"
+        embed.add_field(name="total", value=_clip(f"{tot}\n→ {r.total_insight}", 1024), inline=False)
+    embed.add_field(name="🏆 winner prediction", value=f"**{r.winner}**", inline=False)
+    conf = f"**{r.confidence}%** — {r.confidence_reason}"
+    if r.aureon_prob is not None:
+        market = f"{r.market_prob * 100:.0f}%" if r.market_prob is not None else "n/a"
+        conf += f"\naureon's derived win probability: **{r.aureon_prob}%** vs market {market}"
+    embed.add_field(name="confidence", value=_clip(conf, 1024), inline=False)
+    embed.add_field(name="🎯 sharp angle", value=_clip(r.sharp_angle or "no clear angle — small stake or pass.", 1024),
+                    inline=False)
+    embed.set_footer(text=("ava (mistral · aureon skill) reasoning over ESPN's real lines from one book. "
+                           "no injury/news or betting-split feed, so none is claimed. " + _DISCLAIMER))
+    return embed
+
+
 class SportsCog(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        if config.SPORTS_PICKS_ENABLED and config.ODDS_API_KEY:
+        self._failures: dict[str, int] = {}   # local date -> failed attempts (caps retries)
+        if config.SPORTS_PICKS_ENABLED:
             self._daily.start()
 
     def cog_unload(self) -> None:
@@ -146,6 +193,47 @@ class SportsCog(commands.Cog):
             if start > now - dt.timedelta(hours=6):
                 keep[eid] = snap
         return keep
+
+    # ── which brain makes the read ────────────────────────────────────────
+    @staticmethod
+    def available() -> str:
+        if config.ODDS_API_KEY:
+            return ""
+        if config.MISTRAL_API_KEY:
+            return ""
+        return ("ava runs on Mistral (the aureon skill) — `MISTRAL_API_KEY` isn't set on the host "
+                "yet, so she can't make a read.")
+
+    async def _make_read(self, team: str | None = None) -> tuple[discord.Embed | None, str]:
+        if config.ODDS_API_KEY:
+            report, why = await self._make_report(team)
+            return (_embed(report) if report else None), why
+        return await self._mind_read(team)
+
+    async def _mind_read(self, team: str | None) -> tuple[discord.Embed | None, str]:
+        zone = _zone()
+        now_local = dt.datetime.now(zone)
+        async with aiohttp.ClientSession() as session:
+            games = await espn.fetch_slate(session, now_local)
+            ahead = espn.upcoming(games, until=end_of_sports_day(now_local))
+            if team or not ahead:
+                tomorrow = await espn.fetch_slate(session, now_local + dt.timedelta(days=1))
+                games += tomorrow
+                if not ahead:
+                    ahead = espn.upcoming(games)
+        if team:
+            focus = espn.find(espn.upcoming(games), team)
+            if focus is None:
+                return None, (f"no upcoming game found for **{team}** today or tomorrow in the major "
+                              "leagues (check spelling — the sport may be off-season).")
+            if not focus.has_odds:
+                return None, f"{focus.away.name} @ {focus.home.name} has no line posted yet — try closer to game time."
+            read = await ava_mind.read_slate(self.bot.gateway, [focus], focus=focus)
+        else:
+            if not ava_mind.build_slate(ahead):
+                return None, "no major-league games with posted lines today — no pick."
+            read = await ava_mind.read_slate(self.bot.gateway, ahead)
+        return _mind_embed(read), ""
 
     async def _make_report(self, team: str | None = None) -> tuple[ava.AvaReport | None, str]:
         async with aiohttp.ClientSession() as session:
@@ -217,19 +305,27 @@ class SportsCog(commands.Cog):
             targets.append((channel, s))
         if not targets:
             return
+        if self.available():
+            return
+        if self._failures.get(today, 0) >= 3:
+            return            # ava already failed 3 times today — stop retrying
         try:
-            report, why = await self._make_report()
+            embed, why = await self._make_read()
         except PermissionError as exc:
             log.warning("sports pick disabled: %s", exc)
             return
-        if report is None:
+        except GatewayError as exc:
+            self._failures[today] = self._failures.get(today, 0) + 1
+            log.warning("ava read failed (%d/3): %s", self._failures[today], exc)
+            return
+        if embed is None:
             log.info("sports pick: %s", why)
             for _channel, s in targets:     # don't re-scan every 5 minutes on an empty day
                 await s.set(_NS_LAST, {"date": today, "skipped": why[:200]})
             return
         for channel, s in targets:
             try:
-                await channel.send(embed=_embed(report))
+                await channel.send(embed=embed)
                 await s.set(_NS_LAST, {"date": today})
             except discord.HTTPException as exc:
                 log.info("sports pick post failed in %s: %s", channel.guild.id, exc)
@@ -247,21 +343,23 @@ class SportsCog(commands.Cog):
         if not config.SPORTS_PICKS_ENABLED:
             await interaction.response.send_message("sports picks are turned off.", ephemeral=True)
             return
-        if not config.ODDS_API_KEY:
-            await interaction.response.send_message(
-                "no odds data source yet — set `ODDS_API_KEY` (key at the-odds-api.com) in "
-                "the bot's environment, then try again.", ephemeral=True)
+        missing = self.available()
+        if missing:
+            await interaction.response.send_message(missing, ephemeral=True)
             return
         await interaction.response.defer(thinking=True)
         try:
-            report, why = await self._make_report(team)
+            embed, why = await self._make_read(team)
         except PermissionError as exc:
             await interaction.followup.send(f"❌ {exc} — check `ODDS_API_KEY`.")
             return
-        if report is None:
+        except GatewayError as exc:
+            await interaction.followup.send(f"❌ ava couldn't make a read right now: {exc}")
+            return
+        if embed is None:
             await interaction.followup.send(why)
             return
-        await interaction.followup.send(embed=_embed(report))
+        await interaction.followup.send(embed=embed)
 
 
 async def setup(bot: commands.Bot) -> None:
