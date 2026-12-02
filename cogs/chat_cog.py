@@ -84,6 +84,7 @@ class ChatCog(commands.Cog):
         self._cooldown: dict[int, float] = {}            # per-channel, ambient only
         self._user_cooldown: dict[tuple[int, int], float] = {}  # per-user anti-spam
         self._moods: dict[tuple[int, int], dict] = {}  # (guild,user) -> emotion state
+        self._offline_notice: dict[int, float] = {}     # channel -> last "brain offline" note
 
     def _mood_for(self, guild_id: int, user_id: int, text: str, addressed: bool) -> dict:
         import time
@@ -261,6 +262,19 @@ class ChatCog(commands.Cog):
                     await message.add_reaction("💤")
                 except discord.HTTPException:
                     pass
+                # A setup problem (no key / no plan) won't fix itself on retry — say so
+                # once per channel every 10 minutes instead of leaving only a 💤.
+                if "brain is offline" in str(exc):
+                    now = time.monotonic()
+                    if now - self._offline_notice.get(message.channel.id, -1e9) > 600:
+                        self._offline_notice[message.channel.id] = now
+                        try:
+                            await message.reply(
+                                "i heard you, but my brain is offline right now — my AI provider "
+                                "isn't active yet. slash commands like music, quotes and /search "
+                                "still work. 🖤", mention_author=False)
+                        except discord.HTTPException:
+                            pass
             return
 
         remembered = REMEMBER_RE.findall(raw)

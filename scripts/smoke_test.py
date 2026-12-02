@@ -1274,5 +1274,55 @@ class GatewayErrorHandlingTests(unittest.IsolatedAsyncioTestCase):
         model_gateway._UNAVAILABLE_MODELS.clear()
 
 
+class ChatOfflineNoticeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mention_while_brain_offline_explains_once(self) -> None:
+        from contextlib import asynccontextmanager
+        from cogs.chat_cog import ChatCog
+        from core.model_gateway import GatewayError
+        from core.user_memory import empty_state
+        bot = MagicMock()
+        bot.user.id = 1
+        bot.gateway.narrate = AsyncMock(side_effect=GatewayError(
+            "the brain is offline: the Mistral account has no API plan yet"))
+        bot.get_cog.return_value = None
+        bot.intelligence = None
+        cog = ChatCog(bot)
+        cog._context = AsyncMock(return_value="hi zafven")
+
+        def mention():
+            m = MagicMock()
+            m.content = "<@1> hey"
+            m.author.bot, m.author.id, m.author.display_name = False, 2, "User"
+            m.guild.id, m.channel.id, m.channel.name = 10, 20, "general"
+            m.channel.category = m.channel.parent = None
+            m.channel.permissions_for.return_value.send_messages = True
+            m.mentions = [bot.user]
+            m.reference = None
+            m.attachments = []
+            m.add_reaction = AsyncMock()
+            m.reply = AsyncMock()
+
+            @asynccontextmanager
+            async def typing():
+                yield
+            m.channel.typing = typing
+            return m
+
+        first, second = mention(), mention()
+        with patch("cogs.chat_cog.chat_memory.get_notes", AsyncMock(return_value=[])), \
+             patch("cogs.chat_cog.user_memory.load", AsyncMock(return_value=empty_state())), \
+             patch("cogs.chat_cog.persona.get_directive", AsyncMock(return_value="")), \
+             patch("cogs.chat_cog.culture.get_digest", AsyncMock(return_value="")), \
+             patch("cogs.chat_cog.custombrain.get_text", AsyncMock(return_value="")), \
+             patch("cogs.chat_cog.learned.relevant", AsyncMock(return_value=[])):
+            await cog.on_message(first)
+            cog._user_cooldown.clear()
+            await cog.on_message(second)
+        first.add_reaction.assert_awaited_with("💤")
+        first.reply.assert_awaited_once()
+        self.assertIn("brain is offline", first.reply.call_args.args[0])
+        second.reply.assert_not_awaited()            # once per channel per 10 minutes
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
