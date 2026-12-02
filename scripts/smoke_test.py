@@ -570,17 +570,42 @@ class SearchMatchTests(unittest.TestCase):
 
 
 class QuoteDesignTests(unittest.TestCase):
-    def test_every_background_meets_contrast(self) -> None:
+    def test_every_word_reads_in_the_arts_own_colours(self) -> None:
         from PIL import ImageDraw
         from core import quoteimg as q
         for bg in q.backgrounds():
             base = q._background(bg); W, H = base.size
-            for text in ("short one", " ".join(["a quite long quote with many words"] * 4)):
-                lay = q._layout(ImageDraw.Draw(base.copy()), text, W, H)
-                p = q._place(base, q.THEMES[bg], lay)
-                veil = (0, 0, 0) if p.scrim_dark else (255, 255, 255)
-                c = q._worst_contrast(base, q._regions(W, lay, p.top), p.ink, veil, p.scrim)
-                self.assertGreaterEqual(c, 4.45, f"{bg}: {c:.2f}")
+            for text in ("short one", " ".join(["a quite long quote with many words"] * 4),
+                         "for religion is a product tag on you, like chains to a rock, a statement "
+                         "on a tag for you to argue for, fight for, and die for"):
+                lay, p = q.compose(base, q.THEMES[bg], text)
+                for row, inks in zip(q._word_boxes(W, lay, p.top), p.word_inks):
+                    for box, ink in zip(row, inks):
+                        c = q._worst_contrast(base, [box], ink)
+                        self.assertGreaterEqual(c, q.LARGE_CONTRAST - 0.05, f"{bg}: {c:.2f}")
+                    # one tone per line: no light/dark flicker between words
+                    self.assertEqual(len({q.rel_lum(i) > 0.18 for i in inks}), 1, bg)
+
+    def test_nothing_is_drawn_behind_the_words(self) -> None:
+        import io as _io
+        from PIL import Image, ImageChops
+        from core import quoteimg as q
+        png = q.render_quote(None, "for more atheists will go to heaven, than people in religion.",
+                             "aureon", "@iam_aureon", background="emerald")
+        card = Image.open(_io.BytesIO(png)).convert("RGB")
+        base = q._background("emerald").convert("RGB")
+        diff = ImageChops.difference(card, base).convert("L").point(lambda v: 255 if v > 24 else 0)
+        changed = sum(1 for v in diff.getdata() if v) / (card.width * card.height)
+        # only glyph pixels change — a veil/panel would alter a large area of the art
+        self.assertLess(changed, 0.06, f"{changed:.3f} of the art changed")
+
+    def test_ink_is_the_arts_hue(self) -> None:
+        import colorsys
+        from core import quoteimg as q
+        st = q._stats(q._background("emerald"), (600, 100, 1000, 160))
+        ink, _c = q.sample_ink(st)
+        hue = colorsys.rgb_to_hls(*(v / 255 for v in ink))[0]
+        self.assertAlmostEqual(hue, st.hue, delta=0.03)       # green art → green ink
 
     def test_random_background_varies_and_is_seed_stable(self) -> None:
         from core import quoteimg as q

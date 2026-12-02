@@ -6,12 +6,15 @@ picked at random per quote. Where the words go is computed, not hard-coded:
   • candidate anchors come from composition — the golden section (0.382·H), the
     optical centre (~0.43·H, where the eye settles, slightly above true centre) and
     the geometric centre;
-  • for each anchor, light and dark theme ink are tested against the brightest /
-    darkest streaks under the block (WCAG relative luminance), targeting a 4.5:1
-    contrast ratio;
-  • if the background can't reach that on its own, a soft feathered scrim is added
-    behind the words — and the anchor needing the least scrim wins (ties go to the
-    optical centre), so the art stays as untouched as possible;
+  • nothing is ever drawn behind the words — no veil, panel or shadow. The type's
+    colour is SAMPLED from the art: each word takes the hue of the pixels right
+    behind it, and each line gets one shared lightness (light or dark, never
+    flickering word to word) that clears the brightest / darkest streaks there —
+    WCAG 3:1 for large text, 4.5:1 where the art allows it (the small @handle always
+    aims for 4.5:1). The least-extreme passing shade wins, so the words look like
+    part of the picture;
+  • type size and vertical position are searched together (optical centre first,
+    larger type first) for the spot where the art lets every line read cleanly;
   • lines are balanced (every line close to the same width) within a golden-ratio
     measure (W/φ), with typographic line-height and gaps so nothing crowds.
 
@@ -27,6 +30,8 @@ import random
 from dataclasses import dataclass
 from functools import lru_cache
 
+import colorsys
+
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 _ROOT = os.path.dirname(os.path.dirname(__file__))
@@ -37,7 +42,8 @@ _SANS = os.path.join(_FONT_DIR, "Outfit-Regular.ttf")
 _SANS_BOLD = os.path.join(_FONT_DIR, "Outfit-Bold.ttf")
 
 PHI = (1 + 5 ** 0.5) / 2
-TARGET_CONTRAST = 4.5            # WCAG AA for normal text
+TARGET_CONTRAST = 4.5            # WCAG AA for normal (small) text — the @handle
+LARGE_CONTRAST = 3.0             # WCAG AA for large text — the quote and the name
 SAFE_TOP, SAFE_BOTTOM = 0.08, 0.83   # keep clear of the corner mark + the logo/hashtag footer
 
 
@@ -71,12 +77,6 @@ def rel_lum(rgb: tuple[int, int, int]) -> float:
 def contrast(l1: float, l2: float) -> float:
     hi, lo = max(l1, l2), min(l1, l2)
     return (hi + 0.05) / (lo + 0.05)
-
-
-def _region_lums(bg: Image.Image, box: tuple[int, int, int, int]) -> list[float]:
-    """Relative luminance of a downsampled region (fast, enough for percentiles)."""
-    crop = bg.crop(box).resize((48, 24), Image.BILINEAR)
-    return sorted(rel_lum(px) for px in _pixels(crop))
 
 
 def _pixels(img: Image.Image):
@@ -201,11 +201,11 @@ class _Layout:
     quote_h: int
 
 
-def _layout(draw: ImageDraw.ImageDraw, text: str, W: int, H: int) -> _Layout:
+def _layout(draw: ImageDraw.ImageDraw, text: str, W: int, H: int, scale: float = 1.0) -> _Layout:
     measure = int(W / PHI)                     # golden-ratio line measure
-    avail_h = int(H * (SAFE_BOTTOM - SAFE_TOP) * 0.86)
+    avail_h = int(H * (SAFE_BOTTOM - SAFE_TOP) * 0.86 * scale)
     attrib_h = int(H * 0.085)
-    for size in range(int(H * 0.088), int(H * 0.034), -2):
+    for size in range(int(H * 0.088 * scale), int(H * 0.034), -2):
         font = _font(_SERIF, size)
         lines = _balanced(draw, text, font, measure)
         line_h = int(size * 1.32)
@@ -227,87 +227,168 @@ def _layout(draw: ImageDraw.ImageDraw, text: str, W: int, H: int) -> _Layout:
 @dataclass
 class _Placement:
     top: int
-    ink: tuple[int, int, int]
-    scrim: float          # 0..1 veil strength actually needed (measured)
-    scrim_dark: bool      # darken (light ink) vs lighten (dark ink)
+    word_inks: list[list[tuple[int, int, int]]]   # per line, one ink per word, sampled from the art
+    name_ink: tuple[int, int, int]
+    contrast: float                         # worst contrast actually achieved
 
 
-def _regions(W: int, lay: "_Layout", top: int) -> list[tuple[int, int, int, int]]:
-    """The two areas whose legibility matters: the quote lines and the name strip."""
+def _word_boxes(W: int, lay: "_Layout", top: int) -> list[list[tuple[int, int, int, int]]]:
+    """Where each word's glyphs sit, line by line (lines are centred)."""
+    out = []
+    space = lay.font.getlength(" ")
+    for i, line in enumerate(lay.lines):
+        x = (W - lay.font.getlength(line)) / 2
+        y0 = top + i * lay.line_h
+        row = []
+        for word in line.split(" "):
+            ww = lay.font.getlength(word)
+            row.append((int(x), y0, int(x + max(ww, 1)) + 1, y0 + int(lay.font.size * 1.15)))
+            x += ww + space
+        out.append(row)
+    return out
+
+
+def _name_box(W: int, lay: "_Layout", top: int) -> tuple[int, int, int, int]:
     x0 = (W - lay.block_w) // 2
     attrib_top = top + lay.quote_h + int(lay.font.size * 0.9)
-    return [(x0, top, x0 + lay.block_w, top + lay.quote_h),
-            (x0, attrib_top, x0 + lay.block_w, top + lay.block_h)]
+    return (x0 + lay.block_w // 4, attrib_top, x0 + 3 * lay.block_w // 4, top + lay.block_h)
 
 
-def _worst_contrast(bg: Image.Image, boxes, ink, veil_rgb, s: float) -> float:
-    """Composite a veil of strength s onto the real pixels under each box and return
-    the worst contrast of `ink` against them (brightest streaks for light ink,
-    darkest for dark ink)."""
+@dataclass
+class _Stats:
+    bright: float                     # 95th-percentile luminance (what light ink must beat)
+    dark: float                       # 5th-percentile luminance (what dark ink must beat)
+    hue: float
+    sat: float
+
+
+def _stats(bg: Image.Image, box: tuple[int, int, int, int]) -> _Stats:
+    crop = bg.crop(box).resize((64, 12), Image.BILINEAR)
+    px = list(_pixels(crop))
+    lums = sorted(rel_lum(p) for p in px)
+    n = len(px)
+    r, g, b = (sum(p[i] for p in px) / n / 255 for i in range(3))
+    hue, _l, sat = colorsys.rgb_to_hls(r, g, b)
+    return _Stats(_pct(lums, 0.95), _pct(lums, 0.05), hue, sat)
+
+
+def _worst_contrast(bg: Image.Image, boxes, ink) -> float:
+    """Worst contrast of `ink` against the real pixels under each box (brightest
+    streaks for light ink, darkest for dark ink)."""
+    return min(_ink_contrast(_stats(bg, box), ink) for box in boxes)
+
+
+def _ink_contrast(st: _Stats, ink) -> float:
+    """Worst-case contrast against the pixels behind the text. An ink brighter than
+    every streak is limited by the brightest; darker than every streak, by the
+    darkest; anything in between matches some pixel exactly, so it has none."""
     li = rel_lum(ink)
-    light_ink = li > 0.5
-    worst = float("inf")
-    for box in boxes:
-        crop = bg.crop(box).resize((64, 20), Image.BILINEAR)
-        if s > 0:
-            crop = Image.blend(crop, Image.new("RGB", crop.size, veil_rgb), s)
-        lums = sorted(rel_lum(px) for px in _pixels(crop))
-        ref = _pct(lums, 0.95) if light_ink else _pct(lums, 0.05)
-        worst = min(worst, contrast(li, ref))
-    return worst
+    if li >= st.bright:
+        return contrast(li, st.bright)
+    if li <= st.dark:
+        return contrast(li, st.dark)
+    return 1.0
 
 
-def _needed_scrim(bg, boxes, ink, veil_rgb) -> float:
-    if _worst_contrast(bg, boxes, ink, veil_rgb, 0.0) >= TARGET_CONTRAST:
-        return 0.0
-    lo, hi = 0.0, 0.92
-    if _worst_contrast(bg, boxes, ink, veil_rgb, hi) < TARGET_CONTRAST:
-        return 1.0                     # unreachable — scored out
-    for _ in range(14):
-        mid = (lo + hi) / 2
-        if _worst_contrast(bg, boxes, ink, veil_rgb, mid) >= TARGET_CONTRAST:
-            hi = mid
-        else:
-            lo = mid
-    return hi
+def _shade(st: _Stats, lightness: float) -> tuple[int, int, int]:
+    """The art's own hue (from the pixels behind the text) at a given lightness."""
+    r, g, b = colorsys.hls_to_rgb(st.hue, lightness, max(0.18, min(0.5, st.sat * 0.9)))
+    return (round(r * 255), round(g * 255), round(b * 255))
 
 
-def _place(bg: Image.Image, theme: Theme, lay: _Layout) -> _Placement:
-    W, H = bg.size
-    # anchor -> preference penalty: optical centre preferred, golden section and
-    # geometric centre close behind, the lower golden section as a fallback
-    anchors = {0.43: 0.0, 1 / PHI ** 2: 0.06, 0.5: 0.08, 1 - 1 / PHI ** 2: 0.16}
-    best: tuple[float, _Placement] | None = None
-    for frac, pref_pen in anchors.items():
-        top = int(H * frac - lay.block_h / 2)
-        top = max(int(H * SAFE_TOP), min(top, int(H * SAFE_BOTTOM) - lay.block_h))
-        boxes = _regions(W, lay, top)
-        for ink, dark_veil in ((theme.light_ink, True), (theme.dark_ink, False)):
-            veil = (0, 0, 0) if dark_veil else (255, 255, 255)
-            s = _needed_scrim(bg, boxes, ink, veil)
-            score = s + pref_pen
-            if best is None or score < best[0]:
-                best = (score, _Placement(top, ink, s, dark_veil))
+def _needed_lightness(st: _Stats, direction: str, target: float) -> float:
+    """Least extreme lightness (most colour) in `direction` that reaches 4.5:1, else
+    `target`, else the most legible lightness available."""
+    steps = [x / 100 for x in (range(51, 98) if direction == "light" else range(49, 2, -1))]
+    for need in (max(target, TARGET_CONTRAST), target):
+        for lightness in steps:                         # ordered mid → extreme
+            if _ink_contrast(st, _shade(st, lightness)) >= need:
+                return lightness
+    return max(steps, key=lambda x: _ink_contrast(st, _shade(st, x)))
+
+
+def sample_ink(st: _Stats, target: float = LARGE_CONTRAST,
+               direction: str | None = None) -> tuple[tuple[int, int, int], float]:
+    """An ink in the art's own hue, as close to the art's tone as legibility allows.
+    Returns (rgb, contrast). Never paints anything behind the text."""
+    best = None
+    for d in ((direction,) if direction else ("light", "dark")):
+        ink = _shade(st, _needed_lightness(st, d, target))
+        c = _ink_contrast(st, ink)
+        key = (max(0.0, target - c), -min(c, TARGET_CONTRAST))
+        if best is None or key < best[0]:
+            best = (key, ink, c)
     assert best is not None
-    return best[1]
+    return best[1], best[2]
 
 
-def _scrim(canvas: Image.Image, box: tuple[int, int, int, int], strength: float, dark: bool) -> None:
-    """Soft rounded veil behind the text. The blur radius is kept well inside the
-    padding so the veil is at full measured strength under every glyph and only
-    feathers out in the margin."""
-    if strength <= 0.005:
-        return
-    W, H = canvas.size
-    x0, y0, x1, y1 = box
-    pad = int(min(W, H) * 0.11)
-    sigma = pad / 2.6
-    mask = Image.new("L", (W, H), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((x0 - pad, y0 - pad, x1 + pad, y1 + pad),
-                                           radius=pad * 2, fill=int(255 * min(strength, 0.92)))
-    mask = mask.filter(ImageFilter.GaussianBlur(sigma))
-    veil = Image.new("RGB", (W, H), (0, 0, 0) if dark else (255, 255, 255))
-    canvas.paste(veil, (0, 0), mask)
+def _line_inks(stats: list[_Stats]) -> tuple[list[tuple[int, int, int]], list[float]]:
+    """One tone for the whole line — a single direction AND a single lightness (the
+    one every word on the line needs), so nothing flickers word to word. Each word
+    still takes its hue from the pixels right behind it."""
+    best = None
+    for direction in ("light", "dark"):
+        needs = [_needed_lightness(st, direction, LARGE_CONTRAST) for st in stats]
+        lightness = max(needs) if direction == "light" else min(needs)
+        inks = [_shade(st, lightness) for st in stats]
+        cs = [_ink_contrast(st, ink) for st, ink in zip(stats, inks)]
+        key = (sum(max(0.0, LARGE_CONTRAST - c) for c in cs), -sum(min(c, TARGET_CONTRAST) for c in cs))
+        if best is None or key < best[0]:
+            best = (key, inks, cs)
+    assert best is not None
+    return best[1], best[2]
+
+
+def _place(bg: Image.Image, theme: Theme, lay: _Layout) -> tuple[float, _Placement]:
+    """Best vertical position for this layout. Returns (score, placement); lower is
+    better — legibility shortfall dominates, then distance from the optical centre."""
+    W, H = bg.size
+    cache: dict[tuple[int, int, int, int], _Stats] = {}
+
+    def stats(box):
+        if box not in cache:
+            cache[box] = _stats(bg, box)
+        return cache[box]
+
+    best: tuple[float, _Placement] | None = None
+    lo = int(H * SAFE_TOP)
+    hi = max(lo, int(H * SAFE_BOTTOM) - lay.block_h)
+    for top in sorted({min(hi, max(lo, int(H * f / 100 - lay.block_h / 2))) for f in range(22, 66, 3)}):
+        centre = (top + lay.block_h / 2) / H
+        pref_pen = abs(centre - 0.43) * 0.6         # optical centre preferred
+        rows, cs = [], []
+        for row in _word_boxes(W, lay, top):
+            inks, row_c = _line_inks([stats(b) for b in row])
+            rows.append(inks)
+            cs.extend(row_c)
+        name_ink, name_c = sample_ink(stats(_name_box(W, lay, top)))
+        cs.append(name_c)
+        shortfall = sum(max(0.0, LARGE_CONTRAST - c) for c in cs)
+        discomfort = sum(max(0.0, TARGET_CONTRAST - c) for c in cs) / len(cs)
+        score = shortfall * 10 + discomfort * 0.15 + pref_pen
+        if best is None or score < best[0]:
+            best = (score, _Placement(top, rows, name_ink, min(cs)))
+    assert best is not None
+    return best
+
+
+def compose(bg: Image.Image, theme: Theme, text: str) -> tuple[_Layout, _Placement]:
+    """Pick type size + position. Largest type first; step down only if that lets the
+    words sit where they read cleanly in the art's own colours (a mild penalty keeps
+    the type big whenever it can be)."""
+    W, H = bg.size
+    draw = ImageDraw.Draw(bg.copy())
+    best = None
+    for scale in (1.0, 0.86, 0.74, 0.64, 0.56):
+        cand = _layout(draw, text, W, H, scale)
+        score, cand_place = _place(bg, theme, cand)
+        score += (1.0 - scale) * 0.8
+        if best is None or score < best[0]:
+            best = (score, cand, cand_place)
+        if score < 0.05:
+            break
+    assert best is not None
+    return best[1], best[2]
 
 
 def _draw_tracked(draw: ImageDraw.ImageDraw, xy, text: str, font, fill, tracking: float) -> None:
@@ -357,11 +438,7 @@ def render_quote(avatar_bytes: bytes | None, text: str, name: str, handle: str =
     W, H = canvas.size
     draw = ImageDraw.Draw(canvas)
 
-    lay = _layout(draw, text, W, H)
-    place = _place(canvas, theme, lay)
-    block_x = (W - lay.block_w) // 2
-    _scrim(canvas, (block_x, place.top, block_x + lay.block_w, place.top + lay.block_h),
-           place.scrim, place.scrim_dark)
+    lay, place = compose(canvas, theme, text)
     draw = ImageDraw.Draw(canvas, "RGBA")
 
     # opening quote mark, hung in the accent colour just above the first line
@@ -372,9 +449,12 @@ def render_quote(avatar_bytes: bytes | None, text: str, name: str, handle: str =
 
     # the quote, each balanced line centred
     y = place.top
-    for line in lay.lines:
-        lw = draw.textlength(line, font=lay.font)
-        draw.text(((W - lw) / 2, y), line, font=lay.font, fill=place.ink)
+    space = draw.textlength(" ", font=lay.font)
+    for line, inks in zip(lay.lines, place.word_inks):
+        x = (W - draw.textlength(line, font=lay.font)) / 2
+        for word, ink in zip(line.split(" "), inks):
+            draw.text((x, y), word, font=lay.font, fill=ink)
+            x += draw.textlength(word, font=lay.font) + space
         y += lay.line_h
 
     # attribution: avatar tile + "~ name" over "@handle", centred as one group
@@ -397,14 +477,26 @@ def render_quote(avatar_bytes: bytes | None, text: str, name: str, handle: str =
     tx = gx + (d + gap if disc else 0)
     text_block_h = name_font.size + (int(handle_font.size * 1.35) if handle_txt else 0)
     ty = y + ((d - text_block_h) / 2 if disc else 0)
-    _draw_tracked(draw, (tx, ty), name_txt, name_font, place.ink, tracking)
+    # sample the signature's colour from exactly where it's written (not the avatar),
+    # and keep the @handle in the same tone direction so the pair reads as one
+    name_w = _tracked_len(draw, name_txt, name_font, tracking)
+    nbox = (int(tx), int(ty), int(tx + name_w) + 1, int(ty + name_font.size * 1.15))
+    hbox = (int(tx), int(ty + name_font.size * 1.25), int(tx + text_w) + 1,
+            int(ty + name_font.size * 1.25 + handle_font.size * 1.3)) if handle_txt else nbox
+    pair = [_stats(canvas, nbox), _stats(canvas, hbox)]
+    # follow the quote's last line (light or dark) when that reads; flip only if it can't
+    last = place.word_inks[-1][0] if place.word_inks and place.word_inks[-1] else (0, 0, 0)
+    last_dir = "light" if colorsys.rgb_to_hls(*(c / 255 for c in last))[1] >= 0.5 else "dark"
+    options = []
+    for direction in (last_dir, "dark" if last_dir == "light" else "light"):
+        n_ink, n_c = sample_ink(pair[0], TARGET_CONTRAST, direction)
+        h_ink, h_c = sample_ink(pair[1], TARGET_CONTRAST, direction)
+        shortfall = max(0.0, LARGE_CONTRAST - n_c) + max(0.0, TARGET_CONTRAST - h_c)
+        options.append((shortfall, n_ink, h_ink))
+    _short, name_ink, handle_ink = options[0] if options[0][0] == 0 else min(options, key=lambda o: o[0])
+    _draw_tracked(draw, (tx, ty), name_txt, name_font, name_ink, tracking)
     if handle_txt:
-        muted = tuple(int(c * 0.8 + a * 0.2) for c, a in zip(place.ink, theme.accent))
-        hbox = (int(tx), int(ty + name_font.size * 1.25), int(tx + text_w),
-                int(ty + name_font.size * 1.25 + handle_font.size * 1.3))
-        if _worst_contrast(canvas, [hbox], muted, (0, 0, 0), 0.0) < TARGET_CONTRAST:
-            muted = place.ink
-        draw.text((tx, ty + name_font.size * 1.25), handle_txt, font=handle_font, fill=muted)
+        draw.text((tx, ty + name_font.size * 1.25), handle_txt, font=handle_font, fill=handle_ink)
 
     out = io.BytesIO()
     canvas.save(out, format="PNG", optimize=True)
