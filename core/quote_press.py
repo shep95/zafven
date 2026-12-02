@@ -35,6 +35,10 @@ from core.quote_images import QuoteImageError
 
 log = logging.getLogger("zafven.quotepress")
 
+
+class QuoteBusyError(QuoteImageError):
+    """A retryable press failure (queue full / render timed out) — not the user's fault."""
+
 _CACHE_SIZE = 48
 _AUTO_CAP = 6
 
@@ -127,7 +131,7 @@ class QuotePress:
             self._cache.move_to_end(key)
             return cached
         if self._waiting >= max(1, int(getattr(config, "QUOTE_MAX_QUEUE", 2000))):
-            raise QuoteImageError(
+            raise QuoteBusyError(
                 f"the quote press is slammed right now ({self._waiting} cards in line) — "
                 "try again in a minute.")
         self._waiting += 1
@@ -137,7 +141,7 @@ class QuotePress:
                                              timeout=float(getattr(config, "QUOTE_TIMEOUT", 90)))
         except asyncio.TimeoutError as exc:
             log.warning("quote render timed out (%d waiting)", self._waiting)
-            raise QuoteImageError("that quote took too long to draw — try again.") from exc
+            raise QuoteBusyError("that quote took too long to draw — try again.") from exc
         finally:
             self._waiting -= 1
         self.rendered += 1

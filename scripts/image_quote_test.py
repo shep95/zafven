@@ -172,7 +172,7 @@ class ImageQuoteTests(unittest.IsolatedAsyncioTestCase):
         source.clean_content = "Original words."
         source.author.display_name = "Original author"
         source.author.display_avatar.replace.return_value.read = AsyncMock(return_value=png())
-        cog.source_message = AsyncMock(return_value=source)
+        cog._fetch_source = AsyncMock(return_value=source)
         await QuoteCog.quote.callback(cog, interaction, message_link="https://discord.com/channels/10/20/30")
         source.author.display_avatar.replace.assert_called_once()
         interaction.user.display_avatar.replace.assert_not_called()

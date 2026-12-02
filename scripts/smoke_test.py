@@ -5,6 +5,7 @@ import os
 os.environ.setdefault("QUOTE_WORKERS", "0")  # threads in tests so mocks apply
 
 import asyncio
+import time
 import re
 import sys
 import types
@@ -1441,6 +1442,109 @@ class QuotePressTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.qp.QuotePress().workers, 2)
         with patch("config.QUOTE_WORKERS", 0):
             self.assertEqual(self.qp.QuotePress().workers, 0)
+
+
+class RerunQuoteTests(unittest.IsolatedAsyncioTestCase):
+    """/rerunquote: retryable failures are saved per user and redrawn on demand."""
+
+    def setUp(self) -> None:
+        from cogs import quote_cog
+        self.qc = quote_cog
+        self.store = MagicMock()
+        self.store.get = MagicMock(return_value={})
+        self.store.set = AsyncMock()
+        self.patches = [patch("cogs.quote_cog.store_mod.get_store", AsyncMock(return_value=self.store)),
+                        patch("cogs.quote_cog._SAVE_DELAY", 0.01)]
+        for p in self.patches:
+            p.start()
+        self.bot = MagicMock()
+        self.bot.gateway.narrate = AsyncMock(return_value="small steps still move you forward.")
+        self.cog = quote_cog.QuoteCog(self.bot)
+        self.guild = MagicMock(id=10)
+        self.bot.get_guild.return_value = self.guild
+
+    def tearDown(self) -> None:
+        for p in self.patches:
+            p.stop()
+
+    def _interaction(self, uid=7, iid=1001):
+        i = MagicMock()
+        i.id, i.guild = iid, self.guild
+        i.user.id, i.user.display_name, i.user.name = uid, "Asher", "asher"
+        i.user.display_avatar.replace.return_value.read = AsyncMock(return_value=None)
+        i.response.defer = AsyncMock()
+        i.followup.send = AsyncMock()
+        return i
+
+    async def test_busy_failure_is_saved_but_user_mistakes_are_not(self) -> None:
+        from core.quote_press import QuoteBusyError
+        i = self._interaction()
+        with patch("cogs.quote_cog._render", AsyncMock(side_effect=QuoteBusyError("press is slammed"))):
+            await self.qc.QuoteCog.quote.callback(self.cog, i, text="keep moving.")
+        self.assertIn("/rerunquote", i.followup.send.call_args.args[0])
+        jobs = await self.cog._jobs(self.guild)
+        self.assertEqual(jobs["7"][0]["text"], "keep moving.")
+        i2 = self._interaction(iid=1002)
+        await self.qc.QuoteCog.quote.callback(self.cog, i2, text="x" * 800)     # too long = user's fix
+        self.assertEqual(len(jobs["7"]), 1)
+        self.assertNotIn("/rerunquote", i2.followup.send.call_args.args[0])
+
+    async def test_rerun_redraws_only_your_quotes_and_clears_them(self) -> None:
+        jobs = await self.cog._jobs(self.guild)
+        jobs["7"] = [{"id": "11", "user": 7, "kind": "text", "text": "one", "theme": "gold", "ts": int(time.time())},
+                     {"id": "12", "user": 7, "kind": "text", "text": "two", "theme": None, "ts": int(time.time())}]
+        jobs["8"] = [{"id": "13", "user": 8, "kind": "text", "text": "theirs", "ts": int(time.time())}]
+        i = self._interaction(uid=7)
+        with patch("cogs.quote_cog._render", AsyncMock(return_value=b"png")) as render:
+            await self.qc.QuoteCog.rerunquote.callback(self.cog, i)
+        self.assertEqual([c.args[1] for c in render.call_args_list], ["one", "two"])
+        self.assertEqual(render.call_args_list[0].kwargs["theme"], "gold")       # same card as asked
+        files = [c for c in i.followup.send.call_args_list if "file" in c.kwargs]
+        self.assertEqual(len(files), 2)
+        self.assertNotIn("7", jobs)
+        self.assertIn("8", jobs)                                                 # not yours, untouched
+        self.assertIn("2", i.followup.send.call_args.args[0])
+
+    async def test_still_failing_jobs_stay_saved(self) -> None:
+        from core.quote_press import QuoteBusyError
+        jobs = await self.cog._jobs(self.guild)
+        jobs["7"] = [{"id": "11", "user": 7, "kind": "text", "text": "one", "ts": int(time.time())}]
+        i = self._interaction()
+        with patch("cogs.quote_cog._render", AsyncMock(side_effect=QuoteBusyError("still busy"))):
+            await self.qc.QuoteCog.rerunquote.callback(self.cog, i)
+        self.assertEqual(len(jobs["7"]), 1)
+        self.assertIn("still failing", i.followup.send.call_args.args[0])
+
+    async def test_inspired_rerun_reuses_the_ai_line(self) -> None:
+        from core.quote_press import QuoteBusyError
+        i = self._interaction()
+        img = MagicMock(content_type="image/png", size=100, url="https://cdn.example/x.png")
+        img.read = AsyncMock(return_value=b"img")
+        with patch("cogs.quote_cog.vision_image", return_value=b"jpg"), \
+             patch("cogs.quote_cog._render", AsyncMock(side_effect=QuoteBusyError("busy"))):
+            await self.qc.QuoteCog.quote.callback(self.cog, i, image=img)
+        jobs = await self.cog._jobs(self.guild)
+        self.assertEqual(jobs["7"][0]["text"], "small steps still move you forward.")
+        with patch("cogs.quote_cog._render", AsyncMock(return_value=b"png")) as render:
+            await self.qc.QuoteCog.rerunquote.callback(self.cog, self._interaction(iid=2000))
+        self.assertEqual(self.bot.gateway.narrate.await_count, 1)               # not re-generated
+        self.assertEqual(render.call_args.kwargs["footer"], self.qc._AI_FOOTER)
+
+    async def test_restart_mid_render_saves_the_quote(self) -> None:
+        self.cog._inflight["55"] = (10, {"id": "55", "user": 7, "kind": "text", "text": "half drawn"})
+        await self.cog.on_shutdown()
+        jobs = await self.cog._jobs(self.guild)
+        self.assertEqual(jobs["7"][0]["reason"], "the bot restarted while drawing it")
+        self.store.set.assert_awaited()
+
+    async def test_failure_burst_is_one_store_write(self) -> None:
+        for n in range(30):
+            await self.cog._record_failure(self.guild, {"id": str(n), "user": n % 3, "kind": "text", "text": "t"},
+                                           "busy")
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.store.set.await_count, 1)
+        saved = self.store.set.call_args.args[1]
+        self.assertTrue(all(len(v) <= 10 for v in saved.values()))              # capped per user
 
 
 if __name__ == "__main__":

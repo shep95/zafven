@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import signal
 from contextlib import AsyncExitStack
 
 import discord
@@ -169,6 +170,14 @@ class Zafven(commands.Bot):
             pass
 
     async def close(self) -> None:
+        # let cogs save in-flight work (e.g. quotes mid-render) before going down
+        for cog in list(self.cogs.values()):
+            hook = getattr(cog, "on_shutdown", None)
+            if hook is not None:
+                try:
+                    await asyncio.wait_for(hook(), timeout=8)
+                except Exception:  # noqa: BLE001 — shutdown must always finish
+                    log.exception("shutdown hook failed in %s", type(cog).__name__)
         await self.gateway.close()
         await super().close()
 
@@ -182,6 +191,13 @@ async def main() -> None:
         log.warning(note)
     async with AsyncExitStack() as stack:
         bot = await stack.enter_async_context(Zafven())
+        # Railway stops a deploy with SIGTERM: close cleanly instead of being killed
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, lambda: asyncio.ensure_future(bot.close()))
+            except (NotImplementedError, RuntimeError):
+                pass
         primary_task = asyncio.create_task(bot.start(config.TOKEN))
         ready_task = asyncio.create_task(bot.wait_until_ready())
         tasks = [primary_task, ready_task]
