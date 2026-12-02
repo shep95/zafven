@@ -206,7 +206,7 @@ class ProviderGateway:
         try:
             gw = ModelGateway(api_key=key, model=model or config.MISTRAL_MODEL)
             await gw.start()
-        except Exception as exc:  # noqa: BLE001 — never leak the key in the error
+        except Exception:  # noqa: BLE001 — never leak the key in the error
             log.warning("user provider for guild %s failed to start; using built-in", guild_id)
             return self._builtin
         prov = LLMProvider(gw, name=f"guild-{guild_id}-key", model=model or config.MISTRAL_MODEL)

@@ -120,12 +120,17 @@ def _json_object(text: str) -> dict:
 
 
 def _match_team(name: str, game: espn.Game) -> str | None:
+    """The side the model named. Exact name/abbreviation first; a partial match only
+    counts when it fits exactly one side (two 'Los Angeles' teams must not collide)."""
     n = (name or "").strip().lower()
-    for side in (game.home, game.away):
-        if n and (n == side.name.lower() or n == side.abbr.lower()
-                  or n in side.name.lower() or side.name.lower() in n):
+    if not n:
+        return None
+    sides = (game.home, game.away)
+    for side in sides:
+        if n == side.name.lower() or (side.abbr and n == side.abbr.lower()):
             return side.name
-    return None
+    partial = [s for s in sides if n in s.name.lower() or s.name.lower() in n]
+    return partial[0].name if len(partial) == 1 else None
 
 
 def _clamp_int(value, lo: int, hi: int) -> int | None:

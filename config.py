@@ -22,7 +22,7 @@ def _csv(name: str, default: str) -> list[str]:
 # ── Discord ──────────────────────────────────────────────────────────────
 TOKEN: str = os.getenv("DISCORD_TOKEN", "").strip()
 VOICE_BOT_TOKENS: list[str] = _csv("VOICE_BOT_TOKENS", "")
-GUILD_ID: int | None = int(os.getenv("GUILD_ID")) if os.getenv("GUILD_ID", "").strip() else None
+GUILD_ID: int | None = _int("GUILD_ID", 0) or None     # a typo'd id must not crash startup
 # The bot's creator/owner. Has owner-only controls (see cogs/owner_cog.py) and is
 # always exempt from the bot's own auto-moderation. Defaults to Asher's account.
 OWNER_ID: int = _int("OWNER_ID", 909200076637872188)
@@ -172,6 +172,11 @@ INVITE_LOG_CHANNEL: str = os.getenv("INVITE_LOG_CHANNEL", "invite-log").strip()
 # The bot cannot read your mic — capture needs a separate client, and transcription
 # needs an external engine (off by default → sessions produce no transcripts).
 LISTEN_ENABLED: bool = os.getenv("LISTEN_ENABLED", "true").strip().lower() in {"1", "true", "yes"}
+
+# Seconds to wait after startup before rejoining saved 24/7 voice channels. During a
+# deploy the old and new containers overlap for ~15 s and both are the same Discord
+# user; rejoining at once makes them kick each other out of voice (close code 4006).
+MUSIC_RESTORE_DELAY: int = _int("MUSIC_RESTORE_DELAY", 25)
 
 # ── Quote press (quote-card rendering under load) ────────────────────────
 # Worker processes that draw quote cards in parallel. -1 = one per CPU core (default),

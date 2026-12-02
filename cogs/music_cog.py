@@ -22,6 +22,7 @@ from discord.ext import commands
 
 import config
 from core import music, store
+from core.resilience import spawn
 from core.voice_pool import VoicePool, voice_command, voice_connection
 
 log = logging.getLogger("zafven.music")
@@ -189,14 +190,14 @@ class MusicCog(commands.Cog):
                 log.warning("failed to build audio source: %s", exc)
                 state.queue.popleft()  # drop the bad track and move on
                 state.current = None
-                self.bot.loop.create_task(self._start_next(guild))
+                spawn(self._start_next(guild))
                 return None
 
             def _after(err: Exception | None) -> None:
                 if err:
                     log.warning("playback error in %s: %s", guild.id, err)
                 self.bot.loop.call_soon_threadsafe(
-                    lambda: self.bot.loop.create_task(self._on_track_end(guild)))
+                    lambda: spawn(self._on_track_end(guild)))
 
             try:
                 vc.play(source, after=_after)
@@ -267,7 +268,7 @@ class MusicCog(commands.Cog):
                 await self._notice(guild, "⚠️ streams keep failing (likely YouTube blocking this "
                                           "host, or a network blip) — i'll keep retrying on my own. "
                                           "`/stop` ends it.")
-            self.bot.loop.create_task(self._retry_after(guild, delay))
+            spawn(self._retry_after(guild, delay))
             return
 
         track = await self._start_next(guild)
@@ -840,6 +841,7 @@ class MusicCog(commands.Cog):
             self._restoring_all = False
 
     async def _restore_voice_sessions(self):
+        pending = []
         for guild in self.bot.guilds:
             try:
                 s = await self._store(guild)
@@ -851,9 +853,24 @@ class MusicCog(commands.Cog):
                 state = self._state(guild.id)
                 state.stay = True
                 state.home_channel_id = int(cid)
+                pending.append(guild)
+            else:
+                self._restore_ready.add(guild.id)     # nothing to restore — usable at once
+        if not pending:
+            return
+        # A deploy runs the old and new containers side by side for ~15 s, and both are
+        # the same Discord user: rejoining voice immediately makes them kick each other
+        # (voice close 4006) and can trip the rejoin-loop guard. Wait for the old one to
+        # exit. If it leaves voice sooner, on_voice_state_update rejoins right then.
+        delay = max(0, int(getattr(config, "MUSIC_RESTORE_DELAY", 25)))
+        if delay:
+            await asyncio.sleep(delay)
+        for guild in pending:
             self._restore_ready.add(guild.id)
-            if cid:
+            try:
                 await self._rejoin(guild)
+            except Exception:  # noqa: BLE001 — one server's voice must not block the others
+                log.exception("24/7 restore failed in %s", guild.id)
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState,
@@ -864,6 +881,8 @@ class MusicCog(commands.Cog):
 
         # The bot itself was disconnected (kicked, dragged out, network drop).
         if member.id == self.bot.user.id:
+            if self.bot.is_closed():
+                return                      # we're shutting down — don't fight for the channel
             if state.stay and before.channel is not None and after.channel is None:
                 await asyncio.sleep(2)  # let Discord settle
                 # Only rejoin if we're genuinely disconnected — not mid internal reconnect.

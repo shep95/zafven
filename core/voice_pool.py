@@ -5,8 +5,10 @@ import asyncio
 from functools import wraps
 from types import SimpleNamespace
 
-import discord
-from discord import app_commands
+# These two look unused but are required: discord.py resolves the annotations of the
+# commands wrapped by @voice_command in THIS module's namespace.
+import discord  # noqa: F401
+from discord import app_commands  # noqa: F401
 
 
 class ResponseProxy:

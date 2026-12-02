@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 os.environ.setdefault("QUOTE_WORKERS", "0")  # threads in tests so mocks apply
+os.environ.setdefault("MUSIC_RESTORE_DELAY", "0")
 
 import asyncio
 import time
@@ -685,11 +686,12 @@ class MusicResilienceTests(unittest.IsolatedAsyncioTestCase):
         st = cog._state(1); st.loop_mode = "queue"
         st.queue.extend([self._track("https://x/2"), self._track("https://x/3")])
         st.current = self._track(); st.fail_streak = 2; st.started_at = _t.monotonic()
-        await cog._advance(g)
+        with patch("cogs.music_cog.spawn") as spawned:
+            await cog._advance(g)
         self.assertEqual(st.fail_streak, 3)
         vc.play.assert_not_called()             # waited instead of starting
-        bot.loop.create_task.assert_called()    # retry scheduled
-        bot.loop.create_task.call_args.args[0].close()   # don't leave the coroutine dangling
+        spawned.assert_called()                 # retry scheduled
+        spawned.call_args.args[0].close()       # don't leave the coroutine dangling
 
     async def test_stale_url_is_refreshed_before_play(self) -> None:
         cog, _ = self._cog()
@@ -1437,7 +1439,7 @@ class QuotePressTests(unittest.IsolatedAsyncioTestCase):
 
     def test_auto_workers_follow_the_container_cpu_budget(self) -> None:
         with patch("config.QUOTE_WORKERS", -1), patch("core.quote_press.cpu_budget", return_value=64):
-            self.assertEqual(self.qp.QuotePress().workers, 6)  # capped on huge hosts
+            self.assertEqual(self.qp.QuotePress().workers, 4)  # capped on huge hosts
         with patch("config.QUOTE_WORKERS", -1), patch("core.quote_press.cpu_budget", return_value=2):
             self.assertEqual(self.qp.QuotePress().workers, 2)
         with patch("config.QUOTE_WORKERS", 0):
@@ -1545,6 +1547,252 @@ class RerunQuoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.set.await_count, 1)
         saved = self.store.set.call_args.args[1]
         self.assertTrue(all(len(v) <= 10 for v in saved.values()))              # capped per user
+
+
+class AuditFixTests(unittest.IsolatedAsyncioTestCase):
+    """Regression tests for the bugs found in the full audit."""
+
+    async def test_one_person_cannot_flood_the_quote_queue(self) -> None:
+        from cogs import quote_cog
+        cog = quote_cog.QuoteCog(MagicMock())
+        for n in range(quote_cog._MAX_INFLIGHT_PER_USER):
+            cog._inflight[str(n)] = (10, {"id": str(n), "user": 7})
+        i = MagicMock()
+        i.id, i.guild = 99, MagicMock(id=10)
+        i.user.id = 7
+        i.response.defer = AsyncMock()
+        i.followup.send = AsyncMock()
+        with patch("cogs.quote_cog._render", AsyncMock(return_value=b"png")) as render:
+            await quote_cog.QuoteCog.quote.callback(cog, i, text="one more")
+        render.assert_not_awaited()
+        self.assertIn("already have", i.followup.send.call_args.args[0])
+
+    def test_feed_with_a_doctype_is_refused(self) -> None:
+        from core import social_import as si
+        bomb = '<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lol">]><rss><channel/></rss>'
+        with self.assertRaises(si.ImportError_):
+            si.parse_feed(bomb, si.Source("rss", "x", "x"), 5)
+
+
+
+    # ── security ──
+    async def test_bot_never_pings_everyone_or_roles_by_default(self) -> None:
+        import bot
+        async with bot.Zafven() as client:
+            am = client.allowed_mentions
+            self.assertFalse(am.everyone)
+            self.assertFalse(am.roles)
+            # a feature that must ping mods can still opt in per message
+            merged = am.merge(discord.AllowedMentions(roles=[discord.Object(id=5)]))
+            self.assertTrue(merged.roles)
+            self.assertFalse(merged.everyone)
+
+    async def test_command_errors_do_not_leak_internals(self) -> None:
+        import bot
+        i = MagicMock()
+        i.response.is_done.return_value = False
+        i.response.send_message = AsyncMock()
+        err = discord.app_commands.CommandInvokeError(MagicMock(), KeyError("/opt/secret/path token=abc"))
+        with patch.object(bot.log, "exception"):
+            await bot.Zafven.on_app_command_error(MagicMock(_respond=bot.Zafven._respond), i, err)
+        text = i.response.send_message.call_args.args[0]
+        self.assertIn("KeyError", text)
+        self.assertNotIn("secret", text)
+
+    async def test_feeds_cannot_reach_private_addresses(self) -> None:
+        from core import social_import as si
+        for url in ("http://127.0.0.1/feed", "http://10.0.0.5/rss", "http://169.254.169.254/latest",
+                    "http://[::1]/x"):
+            with self.assertRaises(si.ImportError_):
+                await si._assert_public_host(url)
+
+    def test_x_handle_is_validated(self) -> None:
+        import re
+        self.assertIsNone(re.fullmatch(r"[A-Za-z0-9_]{1,15}", "../2/users/me"))
+
+    # ── reliability ──
+    async def test_wipe_confirmation_survives_its_own_channel_being_deleted(self) -> None:
+        import config as cfg
+        from cogs.owner_cog import _WipeConfirm
+        ch = MagicMock(spec=discord.TextChannel)
+        ch.name, ch.position, ch.mention = "general", 2, "#general"
+        fresh = MagicMock(mention="#general")
+        fresh.edit = AsyncMock()
+        ch.clone = AsyncMock(return_value=fresh)
+        ch.delete = AsyncMock()
+        i = MagicMock()
+        i.user.id = cfg.OWNER_ID
+        i.response.edit_message = AsyncMock()
+        i.edit_original_response = AsyncMock(
+            side_effect=discord.NotFound(MagicMock(status=404, reason="Not Found"), "Unknown Message"))
+        await _WipeConfirm(cfg.OWNER_ID, ch).confirm.callback(i)      # must not raise
+        ch.delete.assert_awaited_once()
+
+    async def test_failed_wipe_rolls_back_the_clone(self) -> None:
+        import config as cfg
+        from cogs.owner_cog import _WipeConfirm
+        ch = MagicMock(spec=discord.TextChannel)
+        ch.name, ch.position, ch.mention = "general", 2, "#general"
+        fresh = MagicMock()
+        fresh.edit = AsyncMock()
+        fresh.delete = AsyncMock()
+        ch.clone = AsyncMock(return_value=fresh)
+        ch.delete = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=403, reason="x"), "no"))
+        i = MagicMock()
+        i.user.id = cfg.OWNER_ID
+        i.response.edit_message = AsyncMock()
+        i.edit_original_response = AsyncMock()
+        await _WipeConfirm(cfg.OWNER_ID, ch).confirm.callback(i)
+        fresh.delete.assert_awaited_once()                           # no duplicate channel left
+
+    async def test_guarded_loop_survives_a_bad_iteration(self) -> None:
+        from core.resilience import guarded
+        calls = []
+
+        @guarded
+        async def body():
+            calls.append(1)
+            raise RuntimeError("boom")
+        with patch("core.resilience.log"):
+            self.assertIsNone(await body())                          # logged, not raised
+        self.assertEqual(calls, [1])
+
+    async def test_spawned_tasks_are_kept_alive(self) -> None:
+        from core import resilience
+        done = asyncio.Event()
+
+        async def work():
+            done.set()
+        task = resilience.spawn(work())
+        self.assertIn(task, resilience._background)
+        await task
+        await asyncio.sleep(0)
+        self.assertNotIn(task, resilience._background)
+
+    async def test_voice_restore_waits_out_the_deploy_overlap(self) -> None:
+        from cogs.music_cog import MusicCog
+        bot = MagicMock()
+        g_plain, g_247 = MagicMock(id=1), MagicMock(id=2)
+        bot.guilds = [g_plain, g_247]
+        cog = MusicCog(bot)
+        stores = {1: MagicMock(get=MagicMock(return_value={})),
+                  2: MagicMock(get=MagicMock(return_value={"channel_id": 77}))}
+        cog._store = AsyncMock(side_effect=lambda g: stores[g.id])
+        cog._rejoin = AsyncMock()
+        slept = []
+
+        async def fake_sleep(sec):
+            slept.append(sec)
+            self.assertIn(1, cog._restore_ready)        # servers with nothing to restore: ready at once
+            self.assertNotIn(2, cog._restore_ready)     # the 24/7 one waits
+            cog._rejoin.assert_not_awaited()
+        with patch("config.MUSIC_RESTORE_DELAY", 25), patch("cogs.music_cog.asyncio.sleep", fake_sleep):
+            await cog._restore_voice_sessions()
+        self.assertEqual(slept, [25])
+        cog._rejoin.assert_awaited_once_with(g_247)
+
+    async def test_capsule_sealed_during_delivery_is_not_lost(self) -> None:
+        from cogs.capsule_cog import CapsuleCog
+        due = {"author_id": 1, "message": "old", "deliver_ts": 1}
+        newer = {"author_id": 2, "message": "sealed mid-delivery", "deliver_ts": 9_999_999_999}
+        state = {"capsules": [due]}
+        store_obj = MagicMock()
+        store_obj.get = MagicMock(side_effect=lambda ns, default=None: state.get(ns, default))
+        store_obj.set = AsyncMock(side_effect=lambda ns, v: state.__setitem__(ns, v))
+        bot = MagicMock()
+        bot.guilds = [MagicMock(id=1)]
+        with patch("cogs.capsule_cog.tasks.Loop.start"):
+            cog = CapsuleCog(bot)
+
+        async def deliver_one(guild, c):
+            state["capsules"] = state["capsules"] + [newer]          # someone seals one right now
+        cog._deliver_one = deliver_one
+        with patch("cogs.capsule_cog.store.get_store", AsyncMock(return_value=store_obj)):
+            await CapsuleCog.deliver.coro(cog)
+        self.assertEqual(state["capsules"], [newer])
+
+    # ── imports ──
+    async def test_import_backfill_resumes_after_a_restart_and_follows_a_recreated_channel(self) -> None:
+        from cogs import import_cog
+        from core import social_import as si
+        guild = MagicMock(id=1)
+        guild.get_channel.return_value = None                         # old id is gone (channel wiped)
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id, channel.name = 555, "asher-posts"
+        channel.send = AsyncMock()
+        guild.text_channels = [channel]
+        table = {"asher": {"platform": "rss", "handle": "h", "link": "l", "channel_id": 1,
+                           "seen": ["a"], "history": 50, "backfill_done": False}}
+        store_obj = MagicMock()
+        store_obj.get = MagicMock(side_effect=lambda ns, default=None: table)
+        store_obj.set = AsyncMock()
+        bot = MagicMock()
+        with patch("cogs.import_cog.tasks.Loop.start"):
+            cog = import_cog.ImportCog(bot)
+        posts = [si.Post("a", "u", "seen already", None), si.Post("b", "u", "missed", None),
+                 si.Post("c", "u", "missed too", None)]
+        cog._fetch = AsyncMock(return_value=posts)
+        with patch("cogs.import_cog.store_mod.get_store", AsyncMock(return_value=store_obj)), \
+             patch("cogs.import_cog._POST_DELAY", 0):
+            await cog._check_one(guild, store_obj, "asher", table["asher"])
+        cog._fetch.assert_awaited_once_with(table["asher"], 50)       # full history, not just 20
+        self.assertEqual(channel.send.await_count, 2)                 # only the unseen ones
+        self.assertEqual(table["asher"]["channel_id"], 555)
+        self.assertTrue(table["asher"]["backfill_done"])
+
+    # ── sports ──
+    def test_team_match_is_unambiguous(self) -> None:
+        from core import ava_mind, espn
+        from datetime import datetime, timezone
+        g = espn.Game("1", "nba", "NBA", datetime.now(timezone.utc),
+                      espn.Side("Los Angeles Lakers", "LAL"), espn.Side("Los Angeles Clippers", "LAC"))
+        self.assertEqual(ava_mind._match_team("LAC", g), "Los Angeles Clippers")
+        self.assertEqual(ava_mind._match_team("Clippers", g), "Los Angeles Clippers")
+        self.assertIsNone(ava_mind._match_team("Los Angeles", g))    # fits both — rejected
+
+    async def test_daily_read_backs_off_then_recovers_same_day(self) -> None:
+        from cogs import sports_cog
+        from core.model_gateway import GatewayError
+        cog = sports_cog.SportsCog.__new__(sports_cog.SportsCog)
+        cog.bot = MagicMock()
+        cog._retry_at, cog._fail_streak = 0.0, 0
+        channel = MagicMock()
+        channel.send = AsyncMock()
+        store_obj = MagicMock(get=MagicMock(return_value={}), set=AsyncMock())
+        cog.bot.guilds = [MagicMock()]
+        cog._make_read = AsyncMock(side_effect=GatewayError("no plan"))
+        with patch("cogs.sports_cog.is_post_window", return_value=True), \
+             patch("cogs.sports_cog._pick_channel", return_value=channel), \
+             patch("cogs.sports_cog.store_mod.get_store", AsyncMock(return_value=store_obj)), \
+             patch("config.MISTRAL_API_KEY", "set"), patch("cogs.sports_cog.log"):
+            run = sports_cog.SportsCog._daily.coro
+            await run(cog)
+            await run(cog)                                   # inside the back-off: no second call
+            self.assertEqual(cog._make_read.await_count, 1)
+            cog._retry_at = 0.0                              # back-off elapsed, problem fixed
+            cog._make_read = AsyncMock(return_value=(discord.Embed(title="x"), ""))
+            await run(cog)
+        channel.send.assert_awaited_once()
+        self.assertEqual(cog._fail_streak, 0)
+
+    async def test_undelivered_quote_is_saved_for_rerun(self) -> None:
+        from cogs import quote_cog
+        store_obj = MagicMock(get=MagicMock(return_value={}), set=AsyncMock())
+        cog = quote_cog.QuoteCog(MagicMock())
+        i = MagicMock()
+        i.id, i.guild = 9, MagicMock(id=10)
+        i.user.id, i.user.display_name, i.user.name = 7, "A", "a"
+        i.user.display_avatar.replace.return_value.read = AsyncMock(return_value=None)
+        i.response.defer = AsyncMock()
+        i.followup.send = AsyncMock(
+            side_effect=discord.HTTPException(MagicMock(status=401, reason="x"), "Invalid Webhook Token"))
+        with patch("cogs.quote_cog.store_mod.get_store", AsyncMock(return_value=store_obj)), \
+             patch("cogs.quote_cog._render", AsyncMock(return_value=b"png")), \
+             patch("cogs.quote_cog._SAVE_DELAY", 0.01):
+            await quote_cog.QuoteCog.quote.callback(cog, i, text="late card")
+            jobs = await cog._jobs(i.guild)
+            await asyncio.sleep(0.03)
+        self.assertEqual(jobs["7"][0]["text"], "late card")
 
 
 if __name__ == "__main__":

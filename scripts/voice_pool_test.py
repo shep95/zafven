@@ -1,4 +1,6 @@
 """Offline multi-account routing tests; no Discord connections or model calls."""
+import os
+os.environ.setdefault("MUSIC_RESTORE_DELAY", "0")
 import asyncio
 import json
 import sys

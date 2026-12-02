@@ -24,7 +24,9 @@ import asyncio
 import hashlib
 import logging
 import multiprocessing
+import multiprocessing.context
 import os
+import sys
 from collections import OrderedDict
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -40,7 +42,7 @@ class QuoteBusyError(QuoteImageError):
     """A retryable press failure (queue full / render timed out) — not the user's fault."""
 
 _CACHE_SIZE = 48
-_AUTO_CAP = 6
+_AUTO_CAP = 4          # ~80 MB per worker; 4 draw ~20 cards/s
 
 
 def cpu_budget() -> int:
@@ -67,6 +69,36 @@ def cpu_budget() -> int:
         return max(1, os.cpu_count() or 1)
 
 
+class _LeanProcess(multiprocessing.context.SpawnProcess):
+    """A spawned worker that does NOT re-import the bot's main module.
+
+    By default a spawned child re-runs `__main__` (bot.py), pulling discord.py and
+    every cog dependency into each worker (~140 MB each). A render worker only needs
+    Pillow + core.quoteimg, so the main-module hint is hidden for the instant the
+    child is launched (~25 MB each instead)."""
+
+    def start(self) -> None:
+        main = sys.modules.get("__main__")
+        spec = getattr(main, "__spec__", None)
+        had_file = hasattr(main, "__file__")
+        file = getattr(main, "__file__", None)
+        try:
+            if main is not None:
+                main.__spec__ = None
+                if had_file:
+                    del main.__file__
+            super().start()
+        finally:
+            if main is not None:
+                main.__spec__ = spec
+                if had_file:
+                    main.__file__ = file
+
+
+class _LeanContext(multiprocessing.context.SpawnContext):
+    Process = _LeanProcess
+
+
 def _warm() -> None:
     """Run once in each worker: load fonts, wallpapers and colour tables up front."""
     for name in quoteimg.backgrounds():
@@ -91,7 +123,7 @@ class QuotePress:
         raw = getattr(config, "QUOTE_WORKERS", -1)
         if raw is None or int(raw) < 0:
             # auto: the CPUs this container may actually use, capped so a big host
-            # doesn't spawn dozens of ~60 MB workers (raise QUOTE_WORKERS to go wider)
+            # doesn't spawn dozens of ~80 MB workers (raise QUOTE_WORKERS to go wider)
             return max(1, min(cpu_budget(), _AUTO_CAP))
         return int(raw)                      # 0 = threads only (tests / tiny hosts)
 
@@ -101,8 +133,7 @@ class QuotePress:
         if self._pool is None:
             # "spawn" — never fork a process that's running an event loop + threads
             self._pool = ProcessPoolExecutor(
-                max_workers=self.workers, mp_context=multiprocessing.get_context("spawn"),
-                initializer=_warm)
+                max_workers=self.workers, mp_context=_LeanContext(), initializer=_warm)
         return self._pool
 
     @property

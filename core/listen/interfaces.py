@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from core.listen.epistemic import Claim, Epistemic, estimate, unknown
+from core.listen.epistemic import Claim, unknown
 
 
 @dataclass

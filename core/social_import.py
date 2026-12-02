@@ -18,16 +18,20 @@ embeds it from the original source rather than the bot re-hosting it.
 """
 from __future__ import annotations
 
+import asyncio
+import ipaddress
+import json
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from urllib.parse import urlparse
+from datetime import datetime
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 
 UA = "zafven-mirror/1.0 (+discord bot; official APIs only)"
 _TIMEOUT = aiohttp.ClientTimeout(total=25)
+_MAX_BODY = 5 * 1024 * 1024        # a feed/API page larger than this is refused, not buffered
 
 
 class ImportError_(Exception):
@@ -96,6 +100,30 @@ def detect(link: str) -> Source:
     return Source("rss", link, link)   # last resort: treat it as a feed URL
 
 
+async def _assert_public_host(url: str) -> None:
+    """Refuse links that resolve to private/loopback/link-local addresses, so a feed
+    or instance URL can't be used to reach the host's internal network."""
+    host = urlparse(url).hostname or ""
+    if not host:
+        raise ImportError_("that link has no host.")
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(host, None)
+    except OSError:
+        raise ImportError_("that host couldn't be found.") from None
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+                or ip.is_multicast or ip.is_unspecified):
+            raise ImportError_("that link points at a private network address, so i won't fetch it.")
+
+
+async def _read_capped(resp: aiohttp.ClientResponse) -> bytes:
+    body = await resp.content.read(_MAX_BODY + 1)
+    if len(body) > _MAX_BODY:
+        raise ImportError_("that source returned too much data to import safely.")
+    return body
+
+
 # ── adapters ─────────────────────────────────────────────────────────────────
 def _dt(value: str | None) -> datetime | None:
     if not value:
@@ -112,9 +140,14 @@ async def _json(session: aiohttp.ClientSession, url: str, params=None, headers=N
             raise ImportError_("that account wasn't found.")
         if r.status in (401, 403):
             raise ImportError_("the platform refused access (missing or insufficient API key).")
+        if r.status == 429:
+            raise ImportError_("the platform is rate-limiting requests — i'll try again later.")
         if r.status != 200:
             raise ImportError_(f"the platform answered {r.status}.")
-        return await r.json(content_type=None)
+        try:
+            return json.loads(await _read_capped(r))
+        except ValueError:
+            raise ImportError_("the platform sent a reply i couldn't read.") from None
 
 
 async def bluesky(session, src: Source, limit: int) -> list[Post]:
@@ -151,6 +184,7 @@ async def bluesky(session, src: Source, limit: int) -> list[Post]:
 
 async def mastodon(session, src: Source, limit: int) -> list[Post]:
     user, host = src.handle.split("@", 1)
+    await _assert_public_host(f"https://{host}")
     acct = await _json(session, f"https://{host}/api/v1/accounts/lookup", {"acct": user})
     src.display = src.display or acct.get("display_name") or user
     posts, max_id = [], None
@@ -219,6 +253,8 @@ async def x_timeline(session, src: Source, limit: int, bearer: str) -> list[Post
     if not bearer:
         raise ImportError_("X needs an X API bearer token (X_BEARER_TOKEN) on a paid tier that "
                            "allows reading timelines. without one, X can't be imported legitimately.")
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", src.handle):
+        raise ImportError_("that doesn't look like an X username.")
     h = {"Authorization": f"Bearer {bearer}", "User-Agent": UA}
     user = await _json(session, f"https://api.twitter.com/2/users/by/username/{src.handle}", headers=h)
     uid = user["data"]["id"]
@@ -251,16 +287,36 @@ _MEDIA = "{http://search.yahoo.com/mrss/}"
 
 
 async def rss(session, src: Source, limit: int) -> list[Post]:
-    async with session.get(src.handle, headers={"User-Agent": UA}, timeout=_TIMEOUT) as r:
-        if r.status != 200:
-            raise ImportError_(f"that link isn't a supported profile and didn't return a feed ({r.status}).")
-        body = await r.text()
+    # follow redirects by hand (max 4) so every hop is checked — a public URL must not
+    # be able to bounce the request to a private address
+    url = src.handle
+    for _hop in range(5):
+        await _assert_public_host(url)
+        async with session.get(url, headers={"User-Agent": UA}, timeout=_TIMEOUT,
+                               allow_redirects=False) as r:
+            if r.status in (301, 302, 303, 307, 308) and r.headers.get("Location"):
+                url = urljoin(url, r.headers["Location"])
+                if not url.lower().startswith(("http://", "https://")):
+                    raise ImportError_("that feed redirects somewhere i can't follow.")
+                continue
+            if r.status != 200:
+                raise ImportError_(
+                    f"that link isn't a supported profile and didn't return a feed ({r.status}).")
+            body = (await _read_capped(r)).decode(r.charset or "utf-8", errors="replace")
+            break
+    else:
+        raise ImportError_("that feed redirects too many times.")
     return parse_feed(body, src, limit)
 
 
 def parse_feed(body: str, src: Source, limit: int) -> list[Post]:
+    # RSS/Atom never need a DTD. Refusing one closes off entity-expansion and
+    # external-entity tricks before the parser ever sees them.
+    head = body[:4096].lower()
+    if "<!doctype" in head or "<!entity" in head:
+        raise ImportError_("that feed uses XML features i don't accept (DOCTYPE/ENTITY).")
     try:
-        root = ET.fromstring(body)
+        root = ET.fromstring(body)  # noqa: S314 — DTDs rejected above; size capped by the fetcher
     except ET.ParseError:
         raise ImportError_("that link isn't a supported profile or an RSS/Atom feed.") from None
     posts: list[Post] = []

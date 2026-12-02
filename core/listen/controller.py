@@ -13,9 +13,9 @@ import re
 import time
 
 from core.listen.devices import Device
-from core.listen.events import Event, EntityType
+from core.listen.events import Event
 from core.listen.retention import RetentionPolicy, deletion_audit
-from core.listen.session import Session, SessionState, apply_transition, TransitionError
+from core.listen.session import Session, SessionState, apply_transition
 
 _NS_SESSIONS = "listen_sessions"      # {session_id: session_dict}
 _NS_EVENTS = "listen_events"          # [event_dict, ...]  (append-only, capped)

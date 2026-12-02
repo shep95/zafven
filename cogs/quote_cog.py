@@ -49,6 +49,7 @@ _AI_FOOTER = "image-inspired · ai-generated"
 
 _NS_FAILED = "quote_failed"          # {user_id: [job, ...]} in each server's store
 _MAX_PER_USER = 10
+_MAX_INFLIGHT_PER_USER = 3
 _KEEP_SECONDS = 7 * 24 * 3600
 _SAVE_DELAY = 3.0                    # batch store writes (a failure burst = one write)
 
@@ -202,6 +203,13 @@ class QuoteCog(commands.Cog):
                        source: discord.Message | None = None) -> None:
         """Draw and post one job; on a retryable failure, save it for /rerunquote."""
         guild = interaction.guild
+        # fairness under load: one person can't fill the press queue by themselves
+        mine = sum(1 for _g, j in self._inflight.values() if j.get("user") == job["user"])
+        if mine >= _MAX_INFLIGHT_PER_USER:
+            await interaction.followup.send(
+                f"❌ you already have {mine} quotes being drawn — wait for those to finish first.",
+                ephemeral=True)
+            return
         self._inflight[job["id"]] = (guild.id, job)
         try:
             png = await self._draw(guild, interaction.user, job, image, source)
@@ -215,8 +223,14 @@ class QuoteCog(commands.Cog):
             return
         finally:
             self._inflight.pop(job["id"], None)
-        await interaction.followup.send(file=discord.File(io.BytesIO(png), filename="quote.png"),
-                                        allowed_mentions=discord.AllowedMentions.none())
+        try:
+            await interaction.followup.send(file=discord.File(io.BytesIO(png), filename="quote.png"),
+                                            allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as exc:
+            # drawn but couldn't be delivered (the 15-minute reply window ran out in a
+            # long queue, or Discord hiccuped) — keep it for /rerunquote
+            log.info("quote drawn but not delivered: %s", exc)
+            await self._record_failure(guild, job, "it was drawn but discord didn't accept the reply")
 
     # ── failed-job storage (per server, per user) ─────────────────────────
     async def _jobs(self, guild: discord.Guild) -> dict[str, list[dict]]:

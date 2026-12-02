@@ -8,6 +8,7 @@ each readable channel (bounded per channel) and returns jump links.
 from __future__ import annotations
 
 import logging
+import time
 
 import discord
 from discord import app_commands
@@ -17,6 +18,7 @@ log = logging.getLogger("zafven.search")
 
 _PER_CHANNEL = 400   # messages scanned per channel
 _MAX_RESULTS = 15
+_TIME_BUDGET = 60.0   # seconds; a huge server gets partial results instead of a hang
 
 
 def _matches(msg: discord.Message, terms: list[str], author: discord.abc.User | None,
@@ -77,8 +79,13 @@ class SearchCog(commands.Cog):
 
         hits: list[discord.Message] = []
         scanned = 0
+        deadline = time.monotonic() + _TIME_BUDGET
+        timed_out = False
         for ch in readable:
             if len(hits) >= _MAX_RESULTS:
+                break
+            if time.monotonic() > deadline:
+                timed_out = True      # big server: answer with what we have, don't hang
                 break
             try:
                 async for msg in ch.history(limit=_PER_CHANNEL):
@@ -92,7 +99,8 @@ class SearchCog(commands.Cog):
 
         if not hits:
             await interaction.followup.send(
-                f"nothing matched across {len(readable)} channel(s) ({scanned} recent messages checked).",
+                f"nothing matched across {len(readable)} channel(s) ({scanned} recent messages checked)"
+                + (" — i ran out of time before checking every channel; narrow it with `channel:`." if timed_out else "."),
                 ephemeral=True)
             return
 
@@ -107,7 +115,8 @@ class SearchCog(commands.Cog):
             title=f"🔎 {len(hits)} result(s)",
             description="\n".join(lines)[:4000],
             color=discord.Color.blurple())
-        embed.set_footer(text=f"searched {len(readable)} channel(s) you can read · last {_PER_CHANNEL} messages each")
+        embed.set_footer(text=f"searched {len(readable)} channel(s) you can read · last {_PER_CHANNEL} messages each"
+                              + (" · stopped early (time limit) — narrow with channel:" if timed_out else ""))
         await interaction.followup.send(embed=embed, ephemeral=True)
 
 

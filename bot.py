@@ -95,6 +95,9 @@ def _load_opus() -> None:
     log.warning("Could not load libopus — voice playback (/say, /play, TTS) may not work.")
 
 
+SAFE_MENTIONS = discord.AllowedMentions(everyone=False, roles=False, users=True, replied_user=True)
+
+
 def build_intents() -> discord.Intents:
     intents = discord.Intents.default()
     intents.members = True
@@ -104,7 +107,11 @@ def build_intents() -> discord.Intents:
 
 class Zafven(commands.Bot):
     def __init__(self) -> None:
-        super().__init__(command_prefix="!", intents=build_intents(), help_command=None)
+        # Safe by default: nothing the bot posts (AI replies, mirrored posts, quoted
+        # text) can ping @everyone/@here or a role. Features that must ping mods pass
+        # their own allowed_mentions, which overrides this for that message only.
+        super().__init__(command_prefix="!", intents=build_intents(), help_command=None,
+                         allowed_mentions=SAFE_MENTIONS)
         self.gateway = ModelGateway()
         # The Asherin adaptive-intelligence layer (scoped memory + pattern
         # intelligence + learning) sits above the gateway. Fail-open: if disabled or
@@ -156,8 +163,21 @@ class Zafven(commands.Bot):
         if isinstance(error, discord.app_commands.MissingPermissions):
             await self._respond(interaction, "You don't have permission to use this command.")
             return
+        if isinstance(error, discord.app_commands.BotMissingPermissions):
+            await self._respond(interaction, "I'm missing a permission I need for that: "
+                                + ", ".join(error.missing_permissions) + ".")
+            return
+        if isinstance(error, discord.app_commands.CommandOnCooldown):
+            await self._respond(interaction, f"Slow down — try again in {error.retry_after:.0f}s.")
+            return
+        if isinstance(error, discord.app_commands.CheckFailure):
+            await self._respond(interaction, "You can't use that command here.")
+            return
         log.exception("Unhandled app-command error", exc_info=error)
-        await self._respond(interaction, f"Something went wrong: `{error}`")
+        # Don't echo internals (paths, keys, payloads) into chat — the log has them.
+        cause = getattr(error, "original", error)
+        await self._respond(interaction, f"Something went wrong on my side ({type(cause).__name__}). "
+                                         "It's been logged — try again in a moment.")
 
     @staticmethod
     async def _respond(interaction: discord.Interaction, content: str) -> None:

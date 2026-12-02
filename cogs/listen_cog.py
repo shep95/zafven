@@ -20,8 +20,7 @@ from discord.ext import commands
 import config
 from core import store as store_mod
 from core.listen import ListenController, ENGINES
-from core.listen.retention import RetentionPolicy
-from core.listen.session import SessionState, TransitionError
+from core.listen.session import TransitionError
 
 log = logging.getLogger("zafven.listen")
 

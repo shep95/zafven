@@ -9,6 +9,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import store, dates
+from core.resilience import guarded
 
 log = logging.getLogger("zafven.capsule")
 
@@ -60,6 +61,7 @@ class CapsuleCog(commands.Cog):
             + ("" if public else " (delivered to your DMs)."), ephemeral=True)
 
     @tasks.loop(hours=6)
+    @guarded
     async def deliver(self) -> None:
         now_ts = int(datetime.now(timezone.utc).timestamp())
         for guild in list(self.bot.guilds):
@@ -69,9 +71,13 @@ class CapsuleCog(commands.Cog):
             if not due:
                 continue
             for c in due:
-                await self._deliver_one(guild, c)
-            remaining = [c for c in capsules if c.get("deliver_ts", 0) > now_ts]
-            await s.set("capsules", remaining)
+                try:
+                    await self._deliver_one(guild, c)
+                except Exception:  # noqa: BLE001 — one malformed capsule mustn't block the rest
+                    log.exception("capsule delivery crashed")
+            # re-read: a capsule sealed while we were delivering must not be overwritten
+            latest = list(s.get("capsules", []) or [])
+            await s.set("capsules", [c for c in latest if c not in due])
 
     async def _deliver_one(self, guild: discord.Guild, c: dict) -> None:
         member = guild.get_member(c["author_id"])

@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 import colorsys
+from array import array
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
@@ -313,16 +314,19 @@ def _grid(name: str):
     w, h = img.size
     lut = _lin_lut()
     px = list(_pixels(img))
-    lum_rows, sat_r, sat_g, sat_b = [], [[0] * (w + 1)], [[0] * (w + 1)], [[0] * (w + 1)]
+    # compact typed arrays (8 bytes a value) — plain lists of Python numbers cost ~5x
+    zero = array("q", bytes(8 * (w + 1)))
+    lum_rows, sat_r, sat_g, sat_b = [], [zero], [zero], [zero]
     for y in range(h):
         row = px[y * w:(y + 1) * w]
-        lum_rows.append([0.2126 * lut[r] + 0.7152 * lut[g] + 0.0722 * lut[b] for r, g, b in row])
+        lum_rows.append(array("d", (0.2126 * lut[r] + 0.7152 * lut[g] + 0.0722 * lut[b] for r, g, b in row)))
         for table, ch in ((sat_r, 0), (sat_g, 1), (sat_b, 2)):
-            prev, acc, line = table[-1], 0, [0]
+            prev, acc, line = table[-1], 0, array("q", [0])
             for x in range(w):
                 acc += row[x][ch]
                 line.append(prev[x + 1] + acc)
             table.append(line)
+    del px
     return w, h, lum_rows, sat_r, sat_g, sat_b
 
 

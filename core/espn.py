@@ -13,6 +13,7 @@ Anything that can't be parsed is skipped, never filled in.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -191,30 +192,44 @@ def parse_event(event: dict, league: str, league_name: str) -> Game | None:
 
 
 # ── fetching ─────────────────────────────────────────────────────────────
+async def _fetch_league(session: aiohttp.ClientSession, stamp: str, key: str, path: str,
+                        name: str) -> list[Game]:
+    params = {"dates": stamp}
+    if key == "ncaab":
+        params.update(groups="50", limit="300")    # all Division I, not just featured games
+    elif key == "ncaaf":
+        params.update(groups="80", limit="300")    # all FBS, not just the top 25
+    try:
+        async with session.get(f"{BASE}/{path}/scoreboard", params=params,
+                               timeout=aiohttp.ClientTimeout(total=15)) as r:
+            if r.status != 200:
+                log.info("espn %s -> %s", key, r.status)
+                return []
+            data = await r.json(content_type=None)
+    except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+        log.info("espn %s failed: %s", key, exc)
+        return []
+    events = data.get("events") if isinstance(data, dict) else None
+    parsed = [g for g in (parse_event(e, key, name) for e in events or [] if isinstance(e, dict)) if g]
+    log.info("espn %s: %d upcoming game(s), %d with odds", key, len(parsed),
+             sum(1 for g in parsed if g.has_odds))
+    return parsed
+
+
 async def fetch_slate(session: aiohttp.ClientSession, day: datetime,
                       leagues: list[tuple[str, str, str]] | None = None) -> list[Game]:
-    """All not-yet-started games on `day` (local date) across the major leagues."""
-    games: list[Game] = []
+    """All not-yet-started games on `day` (local date) across the major leagues,
+    fetched in parallel. A league that fails is skipped, never guessed."""
     stamp = day.strftime("%Y%m%d")
-    for key, path, name in leagues or MAJOR_LEAGUES:
-        url = f"{BASE}/{path}/scoreboard"
-        params = {"dates": stamp}
-        if key == "ncaab":
-            params["groups"] = "50"      # all Division I, not just the featured games
-            params["limit"] = "300"
-        try:
-            async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=15)) as r:
-                if r.status != 200:
-                    log.info("espn %s -> %s", key, r.status)
-                    continue
-                data = await r.json(content_type=None)
-        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-            log.info("espn %s failed: %s", key, exc)
-            continue
-        parsed = [g for g in (parse_event(e, key, name) for e in data.get("events") or []) if g]
-        log.info("espn %s: %d upcoming game(s), %d with odds", key, len(parsed),
-                 sum(1 for g in parsed if g.has_odds))
-        games.extend(parsed)
+    results = await asyncio.gather(
+        *(_fetch_league(session, stamp, key, path, name) for key, path, name in leagues or MAJOR_LEAGUES),
+        return_exceptions=True)
+    games: list[Game] = []
+    for res in results:
+        if isinstance(res, list):
+            games.extend(res)
+        else:
+            log.info("espn league fetch crashed: %r", res)
     return games
 
 

@@ -16,6 +16,7 @@ from discord.ext import commands, tasks
 
 import config
 from core import store
+from core.resilience import guarded
 
 log = logging.getLogger("zafven.ranks")
 
@@ -104,6 +105,7 @@ class RanksCog(commands.Cog):
         return name
 
     @tasks.loop(minutes=5)
+    @guarded
     async def flush(self) -> None:
         for gid in list(self._dirty):
             guild = self.bot.get_guild(gid)

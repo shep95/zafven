@@ -12,7 +12,8 @@ class VoiceWorker(commands.Bot):
         intents = discord.Intents.none()
         intents.guilds = True
         intents.voice_states = True
-        super().__init__(command_prefix=commands.when_mentioned, intents=intents, help_command=None)
+        super().__init__(command_prefix=commands.when_mentioned, intents=intents, help_command=None,
+                         allowed_mentions=discord.AllowedMentions(everyone=False, roles=False))
         self.gateway = gateway
         self.voice_pool = None
 

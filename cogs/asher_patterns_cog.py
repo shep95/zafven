@@ -12,7 +12,6 @@ from discord.ext import commands, tasks
 
 import config
 from core.asher_patterns import repository, public_source, SYSTEM, PatternError, validate_profile, sample_digest
-from core.model_gateway import GatewayError
 
 log = logging.getLogger("zafven.asher_patterns")
 

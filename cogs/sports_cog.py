@@ -19,8 +19,10 @@ Always an estimate, never a guarantee, and every post says so.
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import logging
+import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import aiohttp
@@ -31,6 +33,7 @@ from discord.ext import commands, tasks
 import config
 from core import ava, ava_mind, espn, sportspick, store as store_mod
 from core.model_gateway import GatewayError
+from core.resilience import guarded
 
 log = logging.getLogger("zafven.sports")
 
@@ -157,7 +160,8 @@ def _mind_embed(r: ava_mind.AvaRead) -> discord.Embed:
 class SportsCog(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self._failures: dict[str, int] = {}   # local date -> failed attempts (caps retries)
+        self._retry_at: float = 0.0           # after a failed read, don't retry before this
+        self._fail_streak = 0
         if config.SPORTS_PICKS_ENABLED:
             self._daily.start()
 
@@ -286,6 +290,7 @@ class SportsCog(commands.Cog):
     # Checked every 5 minutes against local time instead of a fixed UTC hour, so it
     # follows daylight saving and still posts once if the bot restarts around noon.
     @tasks.loop(minutes=5)
+    @guarded
     async def _daily(self) -> None:
         now_local = dt.datetime.now(_zone())
         if not is_post_window(now_local):
@@ -307,17 +312,20 @@ class SportsCog(commands.Cog):
             return
         if self.available():
             return
-        if self._failures.get(today, 0) >= 3:
-            return            # ava already failed 3 times today — stop retrying
+        if time.monotonic() < self._retry_at:
+            return            # a recent read failed — backing off before trying again
         try:
             embed, why = await self._make_read()
-        except PermissionError as exc:
-            log.warning("sports pick disabled: %s", exc)
+        except (PermissionError, GatewayError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            # back off 10, 20, 40 min (max 60) so a setup problem (no AI plan, bad key)
+            # isn't hammered every 5 minutes, yet the post still goes out the same day
+            # once it's fixed
+            self._fail_streak += 1
+            wait = min(60, 10 * 2 ** (self._fail_streak - 1))
+            self._retry_at = time.monotonic() + wait * 60
+            log.warning("ava read failed (retry in %d min): %s", wait, exc)
             return
-        except GatewayError as exc:
-            self._failures[today] = self._failures.get(today, 0) + 1
-            log.warning("ava read failed (%d/3): %s", self._failures[today], exc)
-            return
+        self._fail_streak = 0
         if embed is None:
             log.info("sports pick: %s", why)
             for _channel, s in targets:     # don't re-scan every 5 minutes on an empty day

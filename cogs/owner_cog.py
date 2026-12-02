@@ -76,8 +76,12 @@ class OwnerCog(commands.Cog):
             await interaction.response.send_message("i'm not in a server with that id.", ephemeral=True)
             return
         name = guild.name
-        await guild.leave()
-        await interaction.response.send_message(f"👋 left **{name}** (`{guild_id}`).", ephemeral=True)
+        # answer first: leaving the server this was run in would orphan the reply
+        await interaction.response.send_message(f"👋 leaving **{name}** (`{guild_id}`).", ephemeral=True)
+        try:
+            await guild.leave()
+        except discord.HTTPException as exc:
+            await interaction.followup.send(f"couldn't leave **{name}**: {exc}", ephemeral=True)
 
     @owner_grp.command(name="invite", description="Get the link to add the bot to another server.")
     async def invite(self, interaction: discord.Interaction) -> None:
@@ -183,8 +187,11 @@ class OwnerCog(commands.Cog):
         except discord.HTTPException as exc:
             await interaction.followup.send(f"couldn't clear {target.mention}: {exc}", ephemeral=True)
             return
-        await interaction.followup.send(f"🧹 cleared **{len(deleted)}** message(s) in {target.mention}.",
-                                        ephemeral=True)
+        try:
+            await interaction.followup.send(f"🧹 cleared **{len(deleted)}** message(s) in {target.mention}.",
+                                            ephemeral=True)
+        except discord.HTTPException:
+            pass   # a long purge can outlive the 15-minute reply window; the purge itself is done
 
     async def _confirm_wipe(self, interaction: discord.Interaction, target: discord.TextChannel) -> None:
         """Wipe a whole channel by recreating it — instant at any size (purging
@@ -263,14 +270,33 @@ class _WipeConfirm(discord.ui.View):
         self.stop()
         await interaction.response.edit_message(content="🧹 wiping…", view=None)
         old = self.target
+        reason = f"/clear everything by owner {interaction.user}"
         try:
-            fresh = await old.clone(reason=f"/clear everything by owner {interaction.user}")
-            await fresh.edit(position=old.position)
-            await old.delete(reason=f"/clear everything by owner {interaction.user}")
+            fresh = await old.clone(reason=reason)
         except discord.HTTPException as exc:
-            await interaction.edit_original_response(content=f"couldn't wipe {old.mention}: {exc}")
+            await self._tell(interaction, f"couldn't wipe {old.mention}: {exc}")
             return
-        await interaction.edit_original_response(content=f"🧹 wiped — {fresh.mention} is brand new and empty.")
+        try:
+            await fresh.edit(position=old.position)
+            await old.delete(reason=reason)
+        except discord.HTTPException as exc:
+            # don't leave a duplicate behind if the old channel couldn't be removed
+            try:
+                await fresh.delete(reason="rolling back a failed wipe")
+            except discord.HTTPException:
+                pass
+            await self._tell(interaction, f"couldn't wipe {old.mention}: {exc}")
+            return
+        await self._tell(interaction, f"🧹 wiped — {fresh.mention} is brand new and empty.")
+
+    @staticmethod
+    async def _tell(interaction: discord.Interaction, text: str) -> None:
+        """Update the confirmation. If it lived in the channel that was just wiped,
+        it's gone with the channel — that's expected, not an error."""
+        try:
+            await interaction.edit_original_response(content=text)
+        except discord.HTTPException:
+            pass
 
     @discord.ui.button(label="cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:

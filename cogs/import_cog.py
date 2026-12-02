@@ -19,6 +19,7 @@ from discord.ext import commands, tasks
 
 import config
 from core import owner, social_import as si, store as store_mod
+from core.resilience import guarded, spawn
 
 log = logging.getLogger("zafven.import")
 
@@ -149,7 +150,9 @@ class ImportCog(commands.Cog):
         s, table = await self._table(guild)
         rec = {"platform": src.platform, "handle": src.handle, "link": src.link,
                "display": src.display or src.handle, "channel_id": channel.id,
-               "seen": [], "created": int(time.time())}
+               "seen": [], "created": int(time.time()),
+               # the backfill survives restarts: the watcher resumes it until it's done
+               "history": history, "backfill_done": False}
         table[key] = rec
         await s.set(_NS, table)
 
@@ -157,12 +160,16 @@ class ImportCog(commands.Cog):
             f"📥 importing **{len(posts)}** past post(s) from {src.display or src.handle} into "
             f"{channel.mention}, oldest first. i'll keep it updated with new posts every "
             f"{config.IMPORT_POLL_MINUTES} min.", ephemeral=True)
-        self.bot.loop.create_task(self._backfill(guild, key, channel, rec, posts))
+        spawn(self._backfill(guild, key, channel, rec, posts), name=f"import-backfill-{key}")
 
     async def _backfill(self, guild, key, channel, rec, posts) -> None:
         self._backfilling.add((guild.id, key))
         try:
             n = await self._post_all(channel, rec, posts, guild, key)
+            s, table = await self._table(guild)
+            if key in table:
+                table[key]["backfill_done"] = True
+                await s.set(_NS, table)
             await channel.send(f"— imported {n} past post(s). new posts will appear here automatically. —")
         except Exception:  # noqa: BLE001
             log.exception("backfill failed")
@@ -199,27 +206,50 @@ class ImportCog(commands.Cog):
 
     # ── 24/7 watcher ──────────────────────────────────────────────────────
     @tasks.loop(minutes=10)
+    @guarded
     async def _watch(self) -> None:
         for guild in list(self.bot.guilds):
             try:
-                _s, table = await self._table(guild)
+                s, table = await self._table(guild)
             except Exception:  # noqa: BLE001
                 continue
             for key, rec in table.items():
                 if (guild.id, key) in self._backfilling:
                     continue
-                channel = guild.get_channel(rec.get("channel_id", 0))
-                if not isinstance(channel, discord.TextChannel):
-                    continue
                 try:
-                    latest = await self._fetch(rec, 20)
+                    await self._check_one(guild, s, key, rec)
                 except Exception as exc:  # noqa: BLE001 — one bad source mustn't stop the rest
                     log.info("mirror check failed for %s/%s: %s", guild.id, key, exc)
-                    continue
-                seen = set(rec.get("seen", []))
-                new = [p for p in latest if p.id not in seen]
-                if new:
-                    await self._post_all(channel, rec, new, guild, key)
+
+    async def _check_one(self, guild: discord.Guild, s, key: str, rec: dict) -> None:
+        channel = guild.get_channel(rec.get("channel_id", 0))
+        if not isinstance(channel, discord.TextChannel):
+            # the channel was recreated (e.g. /clear everything) — find it by name again
+            channel = discord.utils.get(guild.text_channels, name=f"{key}-posts")
+            if channel is None:
+                return
+            _s, table = await self._table(guild)
+            if key in table:
+                table[key]["channel_id"] = channel.id
+                await s.set(_NS, table)
+        resuming = not rec.get("backfill_done", True)   # older records have no flag = done
+        limit = int(rec.get("history", 20)) if resuming else 20
+        latest = await self._fetch(rec, max(1, limit))
+        seen = set(rec.get("seen", []))
+        new = [p for p in latest if p.id not in seen]
+        if resuming:
+            # a restart interrupted the first import — finish it, oldest first
+            self._backfilling.add((guild.id, key))
+            try:
+                await self._post_all(channel, rec, new, guild, key)
+                _s, table = await self._table(guild)
+                if key in table:
+                    table[key]["backfill_done"] = True
+                    await s.set(_NS, table)
+            finally:
+                self._backfilling.discard((guild.id, key))
+        elif new:
+            await self._post_all(channel, rec, new, guild, key)
 
     @_watch.before_loop
     async def _before(self) -> None:

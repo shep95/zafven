@@ -26,3 +26,4 @@ zafven-storage/
 Thumbs.db
 .vscode/
 .idea/
+.ruff_cache/
