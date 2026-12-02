@@ -1,6 +1,9 @@
 """Offline behavior and extension-registration checks; no live Discord/Gemini calls."""
 from __future__ import annotations
 
+import os
+os.environ.setdefault("QUOTE_WORKERS", "0")  # threads in tests so mocks apply
+
 import asyncio
 import re
 import sys
@@ -1375,6 +1378,69 @@ class QuoteThemeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(render.call_args.args[5], "emerald")
             await quote_cog._render(user, "words", 1, theme="random")
             self.assertIsNone(render.call_args.args[5])           # random → seeded pick
+
+
+class QuotePressTests(unittest.IsolatedAsyncioTestCase):
+    """The quote press: bounded queue, honest overflow, timeout, cache (threads here)."""
+
+    def setUp(self) -> None:
+        from core import quote_press
+        quote_press.reset()
+        self.qp = quote_press
+
+    def tearDown(self) -> None:
+        self.qp.reset()
+
+    async def test_concurrent_requests_all_finish_and_repeats_are_cached(self) -> None:
+        import time as _t
+        calls = []
+
+        def fake(*args):
+            calls.append(args); _t.sleep(0.01); return b"\x89PNG" + repr(args[1]).encode()
+        with patch("config.QUOTE_WORKERS", 0), patch("core.quote_press.quoteimg.render_quote", fake):
+            press = self.qp.press()
+            out = await asyncio.gather(*[press.render(None, f"q{i}", "n") for i in range(40)])
+            self.assertEqual(len(out), 40)
+            self.assertTrue(all(o.startswith(b"\x89PNG") for o in out))
+            again = await press.render(None, "q39", "n")
+            self.assertEqual(again, out[39])
+            self.assertEqual(len(calls), 40)                 # repeat came from the cache
+
+    async def test_overflow_gets_an_honest_busy_reply(self) -> None:
+        import time as _t
+        from core.quote_images import QuoteImageError
+
+        def slow(*args):
+            _t.sleep(0.05); return b"png"
+        with patch("config.QUOTE_WORKERS", 0), patch("config.QUOTE_MAX_QUEUE", 5), \
+                patch("core.quote_press.quoteimg.render_quote", slow):
+            press = self.qp.press()
+            res = await asyncio.gather(*[press.render(None, f"x{i}", "n") for i in range(12)],
+                                       return_exceptions=True)
+        busy = [r for r in res if isinstance(r, QuoteImageError)]
+        self.assertEqual(sum(isinstance(r, bytes) for r in res), 5)
+        self.assertEqual(len(busy), 7)
+        self.assertIn("try again in a minute", str(busy[0]))
+
+    async def test_stuck_render_times_out_cleanly(self) -> None:
+        import time as _t
+        from core.quote_images import QuoteImageError
+
+        def stuck(*args):
+            _t.sleep(1.5); return b"png"
+        with patch("config.QUOTE_WORKERS", 0), patch("config.QUOTE_TIMEOUT", 0.2), \
+                patch("core.quote_press.quoteimg.render_quote", stuck):
+            with self.assertRaises(QuoteImageError):
+                await self.qp.press().render(None, "slow", "n")
+        self.assertEqual(self.qp.press().waiting, 0)            # queue slot released
+
+    def test_auto_workers_follow_the_container_cpu_budget(self) -> None:
+        with patch("config.QUOTE_WORKERS", -1), patch("core.quote_press.cpu_budget", return_value=64):
+            self.assertEqual(self.qp.QuotePress().workers, 6)  # capped on huge hosts
+        with patch("config.QUOTE_WORKERS", -1), patch("core.quote_press.cpu_budget", return_value=2):
+            self.assertEqual(self.qp.QuotePress().workers, 2)
+        with patch("config.QUOTE_WORKERS", 0):
+            self.assertEqual(self.qp.QuotePress().workers, 0)
 
 
 if __name__ == "__main__":

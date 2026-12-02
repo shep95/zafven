@@ -173,6 +173,14 @@ INVITE_LOG_CHANNEL: str = os.getenv("INVITE_LOG_CHANNEL", "invite-log").strip()
 # needs an external engine (off by default → sessions produce no transcripts).
 LISTEN_ENABLED: bool = os.getenv("LISTEN_ENABLED", "true").strip().lower() in {"1", "true", "yes"}
 
+# ── Quote press (quote-card rendering under load) ────────────────────────
+# Worker processes that draw quote cards in parallel. -1 = one per CPU core (default),
+# 0 = threads only. Requests past QUOTE_MAX_QUEUE waiting get a polite "busy" reply;
+# a render taking longer than QUOTE_TIMEOUT seconds fails cleanly instead of hanging.
+QUOTE_WORKERS: int = _int("QUOTE_WORKERS", -1)
+QUOTE_MAX_QUEUE: int = _int("QUOTE_MAX_QUEUE", 2000)
+QUOTE_TIMEOUT: int = _int("QUOTE_TIMEOUT", 90)
+
 # ── Ava sports-betting (daily game read) ─────────────────────────────────
 # Ava runs on Mistral (the aureon skill): she reads today's real slate from ESPN's
 # public scoreboard (no key) and makes the call. Every day at SPORTS_PICK_TIME in

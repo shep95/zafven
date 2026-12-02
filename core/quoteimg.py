@@ -121,17 +121,26 @@ def backgrounds() -> list[str]:
 
 
 # ── text layout ───────────────────────────────────────────────────────────────
-def _wrap(draw: ImageDraw.ImageDraw, words: list[str], font, max_w: int) -> list[str]:
-    lines, cur = [], ""
-    for w in words:
-        trial = f"{cur} {w}".strip()
-        if not cur or draw.textlength(trial, font=font) <= max_w:
-            cur = trial
+def _word_metrics(font, words: list[str]) -> tuple[list[float], float]:
+    """Each word measured once (+ the space width). Segment widths are then sums —
+    exact to within kerning across the space, which display type doesn't need."""
+    return [font.getlength(w) for w in words], font.getlength(" ")
+
+
+def _wrap(draw: ImageDraw.ImageDraw, words: list[str], font, max_w: int,
+          metrics: tuple[list[float], float] | None = None) -> list[str]:
+    ws, sp = metrics or _word_metrics(font, words)
+    lines, cur, cur_w = [], [], 0.0
+    for w, ww in zip(words, ws):
+        trial = ww if not cur else cur_w + sp + ww
+        if not cur or trial <= max_w:
+            cur.append(w)
+            cur_w = trial
         else:
-            lines.append(cur)
-            cur = w
+            lines.append(" ".join(cur))
+            cur, cur_w = [w], ww
     if cur:
-        lines.append(cur)
+        lines.append(" ".join(cur))
     return lines
 
 
@@ -147,11 +156,16 @@ def _balanced(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> list[st
     words = text.split()
     if not words:
         return [""]
-    k = len(_wrap(draw, words, font, max_w))
+    metrics = _word_metrics(font, words)
+    k = len(_wrap(draw, words, font, max_w, metrics))
     if k <= 1:
         return [" ".join(words)]
     n = len(words)
-    width = lambda i, j: draw.textlength(" ".join(words[i:j]), font=font)  # noqa: E731
+    ws, sp = metrics
+    prefix = [0.0]
+    for ww in ws:
+        prefix.append(prefix[-1] + ww)
+    width = lambda i, j: prefix[j] - prefix[i] + sp * (j - i - 1)  # noqa: E731
     total = width(0, n)
     target = total / k
     big = (max_w * 0.30) ** 2
@@ -182,7 +196,7 @@ def _balanced(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> list[st
                 if cost < best[j][l]:
                     best[j][l], back[j][l] = cost, i
     if best[n][k] == INF:
-        return _wrap(draw, words, font, max_w)
+        return _wrap(draw, words, font, max_w, metrics)
     lines, j = [], n
     for l in range(k, 0, -1):
         i = back[j][l]
@@ -262,9 +276,73 @@ class _Stats:
     sat: float
 
 
+_SAMPLE = 4          # colour sampling runs on a 1/4-size copy of the art (16x fewer pixels)
+
+
+@lru_cache(maxsize=8)
+def _small(name: str) -> Image.Image:
+    bg = _background(name)
+    return bg.resize((bg.width // _SAMPLE, bg.height // _SAMPLE), Image.BILINEAR)
+
+
 def _stats(bg: Image.Image, box: tuple[int, int, int, int]) -> _Stats:
+    """Luminance range + hue of the art under `box`. `bg` may be a theme name (fast,
+    cached small copy) or an image (exact — used for the signature on the canvas)."""
+    if isinstance(bg, str):
+        x0, y0, x1, y1 = (v // _SAMPLE for v in box)
+        return _stats_small(bg, (x0, y0, max(x1, x0 + 1), max(y1, y0 + 1)))
     crop = bg.crop(box).resize((64, 12), Image.BILINEAR)
-    px = list(_pixels(crop))
+    return _summarise(list(_pixels(crop)))
+
+
+_LIN_LUT = None
+
+
+def _lin_lut() -> list[float]:
+    global _LIN_LUT
+    if _LIN_LUT is None:
+        _LIN_LUT = [_lin(v) for v in range(256)]
+    return _LIN_LUT
+
+
+@lru_cache(maxsize=8)
+def _grid(name: str):
+    """Per-wallpaper tables, built once: per-pixel luminance rows of the small copy, and
+    summed-area tables of R, G, B so a region's mean colour is O(1)."""
+    img = _small(name)
+    w, h = img.size
+    lut = _lin_lut()
+    px = list(_pixels(img))
+    lum_rows, sat_r, sat_g, sat_b = [], [[0] * (w + 1)], [[0] * (w + 1)], [[0] * (w + 1)]
+    for y in range(h):
+        row = px[y * w:(y + 1) * w]
+        lum_rows.append([0.2126 * lut[r] + 0.7152 * lut[g] + 0.0722 * lut[b] for r, g, b in row])
+        for table, ch in ((sat_r, 0), (sat_g, 1), (sat_b, 2)):
+            prev, acc, line = table[-1], 0, [0]
+            for x in range(w):
+                acc += row[x][ch]
+                line.append(prev[x + 1] + acc)
+            table.append(line)
+    return w, h, lum_rows, sat_r, sat_g, sat_b
+
+
+@lru_cache(maxsize=8192)
+def _stats_small(name: str, box: tuple[int, int, int, int]) -> _Stats:
+    w, h, lum_rows, sr, sg, sb = _grid(name)
+    x0, y0, x1, y1 = max(0, box[0]), max(0, box[1]), min(w, box[2]), min(h, box[3])
+    if x1 <= x0 or y1 <= y0:
+        x0, y0, x1, y1 = 0, 0, 1, 1
+    lums = sorted(v for row in lum_rows[y0:y1] for v in row[x0:x1])
+    n = (x1 - x0) * (y1 - y0)
+
+    def mean(t):
+        return (t[y1][x1] - t[y0][x1] - t[y1][x0] + t[y0][x0]) / n / 255
+
+    hue, _l, sat = colorsys.rgb_to_hls(mean(sr), mean(sg), mean(sb))
+    return _Stats(_pct(lums, 0.95), _pct(lums, 0.05), hue, sat)
+
+
+def _summarise(px: list) -> _Stats:
     lums = sorted(rel_lum(p) for p in px)
     n = len(px)
     r, g, b = (sum(p[i] for p in px) / n / 255 for i in range(3))
@@ -290,21 +368,57 @@ def _ink_contrast(st: _Stats, ink) -> float:
     return 1.0
 
 
+_LIGHT_STEPS = [x / 100 for x in range(51, 98)]      # mid → extreme (light)
+_DARK_STEPS = [x / 100 for x in range(49, 2, -1)]     # mid → extreme (dark)
+
+
+@lru_cache(maxsize=4096)
+def _shade_table(hue_q: int, sat_q: int) -> dict[float, tuple[tuple[int, int, int], float]]:
+    """lightness -> (rgb, relative luminance) for one quantised hue/saturation."""
+    hue, sat = hue_q / 400, sat_q / 100
+    out = {}
+    for lightness in _LIGHT_STEPS + _DARK_STEPS:
+        r, g, b = colorsys.hls_to_rgb(hue, lightness, sat)
+        rgb = (round(r * 255), round(g * 255), round(b * 255))
+        out[lightness] = (rgb, rel_lum(rgb))
+    return out
+
+
+def _table(st: _Stats):
+    return _shade_table(round(st.hue * 400) % 400, round(max(0.18, min(0.5, st.sat * 0.9)) * 100))
+
+
 def _shade(st: _Stats, lightness: float) -> tuple[int, int, int]:
     """The art's own hue (from the pixels behind the text) at a given lightness."""
-    r, g, b = colorsys.hls_to_rgb(st.hue, lightness, max(0.18, min(0.5, st.sat * 0.9)))
-    return (round(r * 255), round(g * 255), round(b * 255))
+    return _table(st)[round(lightness, 2)][0]
+
+
+def _lum_contrast(st: _Stats, li: float) -> float:
+    if li >= st.bright:
+        return contrast(li, st.bright)
+    if li <= st.dark:
+        return contrast(li, st.dark)
+    return 1.0
 
 
 def _needed_lightness(st: _Stats, direction: str, target: float) -> float:
     """Least extreme lightness (most colour) in `direction` that reaches 4.5:1, else
-    `target`, else the most legible lightness available."""
-    steps = [x / 100 for x in (range(51, 98) if direction == "light" else range(49, 2, -1))]
+    `target`, else the most legible (most extreme) lightness. Contrast only grows as
+    the shade moves toward the extreme, so this is a binary search, not a scan."""
+    steps = _LIGHT_STEPS if direction == "light" else _DARK_STEPS
+    table = _table(st)
     for need in (max(target, TARGET_CONTRAST), target):
-        for lightness in steps:                         # ordered mid → extreme
-            if _ink_contrast(st, _shade(st, lightness)) >= need:
-                return lightness
-    return max(steps, key=lambda x: _ink_contrast(st, _shade(st, x)))
+        if _lum_contrast(st, table[steps[-1]][1]) < need:
+            continue                                  # even the extreme can't reach it
+        lo, hi = 0, len(steps) - 1
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if _lum_contrast(st, table[steps[mid]][1]) >= need:
+                hi = mid
+            else:
+                lo = mid + 1
+        return steps[lo]
+    return steps[-1]
 
 
 def sample_ink(st: _Stats, target: float = LARGE_CONTRAST,
@@ -347,7 +461,7 @@ def _place(bg: Image.Image, theme: Theme, lay: _Layout) -> tuple[float, _Placeme
 
     def stats(box):
         if box not in cache:
-            cache[box] = _stats(bg, box)
+            cache[box] = _stats(theme.name, box)      # cached small copy of the art
         return cache[box]
 
     best: tuple[float, _Placement] | None = None
@@ -499,5 +613,5 @@ def render_quote(avatar_bytes: bytes | None, text: str, name: str, handle: str =
         draw.text((tx, ty + name_font.size * 1.25), handle_txt, font=handle_font, fill=handle_ink)
 
     out = io.BytesIO()
-    canvas.save(out, format="PNG", optimize=True)
+    canvas.save(out, format="PNG", compress_level=6)
     return out.getvalue()

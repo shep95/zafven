@@ -26,7 +26,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import quoteimg
+from core import quote_press, quoteimg
 from core.brain_loader import load
 from core.model_gateway import GatewayError
 from core.quote_images import MAX_IMAGE_BYTES, MAX_QUOTE_CHARS, QuoteImageError, vision_image
@@ -71,9 +71,10 @@ async def _render(author: discord.abc.User, text: str, seed: int, footer: str = 
     avatar = await _avatar_bytes(author)
     # a named theme if chosen, else a random Asherin background seeded per quote
     background = theme if theme in quoteimg.THEMES else None
-    return await asyncio.to_thread(
-        quoteimg.render_quote, avatar, text, author.display_name, _handle(author), footer,
-        background, seed)
+    # rendered on the quote press: worker processes + a bounded queue, so a crowd of
+    # /quote requests runs in parallel and never freezes the bot (core/quote_press.py)
+    return await quote_press.press().render(
+        avatar, text, author.display_name, _handle(author), footer, background, seed)
 
 
 class QuoteCog(commands.Cog):
@@ -84,6 +85,7 @@ class QuoteCog(commands.Cog):
 
     def cog_unload(self) -> None:
         self.bot.tree.remove_command(self._menu.name, type=self._menu.type)
+        quote_press.reset()
 
     # ── access checks ────────────────────────────────────────────────────
     async def source_message(self, interaction: discord.Interaction, link: str) -> discord.Message:

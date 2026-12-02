@@ -1,4 +1,6 @@
 """Offline vision routing and local quote-card rendering checks."""
+import os
+os.environ.setdefault("QUOTE_WORKERS", "0")
 import io
 from pathlib import Path
 import sys
