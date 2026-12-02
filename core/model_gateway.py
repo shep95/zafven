@@ -33,6 +33,34 @@ class GatewayError(RuntimeError):
     """Raised when the model cannot produce a usable response."""
 
 
+class _PermanentError(Exception):
+    """A Mistral reply that retrying can't fix (auth, billing, bad request)."""
+
+
+# Models the account's plan rejected (403 tier_not_allowed) — skipped from then on.
+_UNAVAILABLE_MODELS: set[str] = set()
+
+
+def _fallback_model(model: str) -> str:
+    chat = (config.CHAT_MODEL or "mistral-small-latest").strip()
+    if model and model != chat and chat not in _UNAVAILABLE_MODELS:
+        return chat
+    if model != "open-mistral-nemo" and "open-mistral-nemo" not in _UNAVAILABLE_MODELS:
+        return "open-mistral-nemo"
+    return ""
+
+
+def _explain(status: int, body: str) -> str:
+    if status == 401:
+        return "the brain is offline: Mistral rejected MISTRAL_API_KEY (401) — check the key."
+    if status == 402 or "billing_no_api_budget" in body:
+        return ("the brain is offline: the Mistral account has no API plan yet — choose one at "
+                "console.mistral.ai (Billing). the key is fine.")
+    if status == 403:
+        return "the brain is offline: Mistral refused the request for this account (403)."
+    return f"Mistral {status}: {body[:300]}"
+
+
 class ModelGateway:
     def __init__(
         self,
@@ -174,6 +202,10 @@ class ModelGateway:
         if not self._api_key:
             # Don't burn retries on a guaranteed 401 — say plainly what's missing.
             raise GatewayError("the brain is offline: MISTRAL_API_KEY is not set on the host.")
+        # A model the account's plan doesn't include falls back to the chat model.
+        model = payload.get("model", "")
+        if model in _UNAVAILABLE_MODELS and _fallback_model(model):
+            payload = {**payload, "model": _fallback_model(model)}
         url = f"{self._base_url}/chat/completions"
         last_err: Exception | None = None
         for attempt in range(1, attempts + 1):
@@ -184,9 +216,20 @@ class ModelGateway:
                         raise GatewayError(f"Mistral transient {resp.status}")
                     if resp.status != 200:
                         body = await resp.text()
-                        raise GatewayError(f"Mistral {resp.status}: {body[:300]}")
+                        if resp.status == 403 and "tier_not_allowed" in body:
+                            fallback = _fallback_model(payload.get("model", ""))
+                            if fallback:
+                                _UNAVAILABLE_MODELS.add(payload["model"])
+                                log.warning("Mistral model %s isn't in this account's plan; using %s",
+                                            payload["model"], fallback)
+                                payload = {**payload, "model": fallback}
+                                continue
+                        # 4xx (bad key, no plan, bad request) won't fix itself — fail now.
+                        raise _PermanentError(_explain(resp.status, body))
                     data = await resp.json()
                     return self._extract(data)
+            except _PermanentError as exc:
+                raise GatewayError(str(exc)) from None
             except (aiohttp.ClientError, asyncio.TimeoutError, GatewayError) as exc:
                 last_err = exc
                 if attempt < attempts:

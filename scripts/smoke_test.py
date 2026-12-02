@@ -1230,5 +1230,49 @@ class AvaMindTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(SportsCog.available(), "")
 
 
+class GatewayErrorHandlingTests(unittest.IsolatedAsyncioTestCase):
+    """Mistral account problems fail fast and clearly; plan-blocked models fall back."""
+
+    class _Resp:
+        def __init__(self, status, body="", data=None):
+            self.status, self._body, self._data = status, body, data
+        async def text(self):
+            return self._body
+        async def json(self):
+            return self._data
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *a):
+            return False
+
+    def _gateway(self, responses):
+        from core.model_gateway import ModelGateway
+        gw = ModelGateway(api_key="test-key")
+        gw._session = MagicMock(closed=False)
+        gw._session.post = MagicMock(side_effect=responses)
+        return gw
+
+    async def test_no_plan_fails_once_with_a_clear_message(self) -> None:
+        from core.model_gateway import GatewayError
+        gw = self._gateway([self._Resp(402, '{"type":"billing_no_api_budget_configured"}')])
+        with self.assertRaises(GatewayError) as ctx:
+            await gw._post_with_retry({"model": "mistral-small-latest", "messages": []})
+        self.assertIn("no API plan", str(ctx.exception))
+        self.assertEqual(gw._session.post.call_count, 1)        # no pointless retries
+
+    async def test_plan_blocked_model_falls_back_to_chat_model(self) -> None:
+        from core import model_gateway
+        model_gateway._UNAVAILABLE_MODELS.clear()
+        ok = {"choices": [{"message": {"content": "hi"}}]}
+        gw = self._gateway([self._Resp(403, '{"type":"tier_not_allowed"}'), self._Resp(200, data=ok)])
+        with patch("config.CHAT_MODEL", "mistral-small-latest"):
+            out = await gw._post_with_retry({"model": "mistral-large-latest", "messages": []})
+        self.assertEqual(out, "hi")
+        second = gw._session.post.call_args_list[1].kwargs["json"]["model"]
+        self.assertEqual(second, "mistral-small-latest")
+        self.assertIn("mistral-large-latest", model_gateway._UNAVAILABLE_MODELS)
+        model_gateway._UNAVAILABLE_MODELS.clear()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
