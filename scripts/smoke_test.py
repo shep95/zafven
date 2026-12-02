@@ -1324,5 +1324,33 @@ class ChatOfflineNoticeTests(unittest.IsolatedAsyncioTestCase):
         second.reply.assert_not_awaited()            # once per channel per 10 minutes
 
 
+class QuoteThemeTests(unittest.IsolatedAsyncioTestCase):
+    def test_avatar_is_a_borderless_rounded_square(self) -> None:
+        import io as _io
+        from PIL import Image
+        from core import quoteimg
+        buf = _io.BytesIO()
+        Image.new("RGB", (64, 64), (200, 30, 30)).save(buf, "PNG")
+        tile = quoteimg._avatar_tile(buf.getvalue(), 100)
+        self.assertEqual(tile.getpixel((0, 0))[3], 0)            # rounded corner is transparent
+        self.assertEqual(tile.getpixel((50, 0))[:3], (200, 30, 30))  # straight top edge, no ring
+        self.assertEqual(tile.getpixel((0, 50))[:3], (200, 30, 30))  # straight side, no ring
+
+    async def test_named_theme_is_used(self) -> None:
+        from cogs import quote_cog
+        names = {c.name: c.value for c in quote_cog.THEME_CHOICES}
+        self.assertEqual(names["golden hour"], "gold")
+        self.assertEqual(names["emerald veil"], "emerald")
+        self.assertEqual(names["amber haze"], "amber")
+        self.assertIn("surprise me (random)", names)
+        user = MagicMock(display_name="Asher", name="asher")
+        user.display_avatar.replace.return_value.read = AsyncMock(return_value=None)
+        with patch("cogs.quote_cog.quoteimg.render_quote", return_value=b"png") as render:
+            await quote_cog._render(user, "words", 1, theme="emerald")
+            self.assertEqual(render.call_args.args[5], "emerald")
+            await quote_cog._render(user, "words", 1, theme="random")
+            self.assertIsNone(render.call_args.args[5])           # random → seeded pick
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

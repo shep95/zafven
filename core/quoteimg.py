@@ -15,9 +15,9 @@ picked at random per quote. Where the words go is computed, not hard-coded:
   • lines are balanced (every line close to the same width) within a golden-ratio
     measure (W/φ), with typographic line-height and gaps so nothing crowds.
 
-Type: Instrument Serif Italic for the quote, Outfit (a geometric sans that matches
-the backgrounds' "asherin empire" lettering) for the attribution. The author's avatar
-sits in a small ringed circle beside their name.
+Type: Instrument Serif Italic for the quote, the same serif for the author's name (a signature), Outfit (a geometric sans matching
+the backgrounds' "asherin empire" lettering) for the @handle. The author's avatar
+sits in a small rounded-square tile (no border) beside their name.
 """
 from __future__ import annotations
 
@@ -44,15 +44,16 @@ SAFE_TOP, SAFE_BOTTOM = 0.08, 0.83   # keep clear of the corner mark + the logo/
 @dataclass(frozen=True)
 class Theme:
     name: str
+    title: str                        # what people pick in /quote theme:
     light_ink: tuple[int, int, int]   # used on dark ground
     dark_ink: tuple[int, int, int]    # used on light ground
-    accent: tuple[int, int, int]      # quote mark, avatar ring
+    accent: tuple[int, int, int]      # quote mark, handle tint
 
 
 THEMES = {
-    "amber":   Theme("amber",   (248, 238, 224), (38, 24, 12), (214, 162, 98)),
-    "emerald": Theme("emerald", (236, 246, 228), (12, 34, 16), (150, 204, 128)),
-    "gold":    Theme("gold",    (255, 236, 196), (28, 19, 6),  (232, 184, 92)),
+    "amber":   Theme("amber",   "amber haze",   (248, 238, 224), (38, 24, 12), (214, 162, 98)),
+    "emerald": Theme("emerald", "emerald veil", (236, 246, 228), (12, 34, 16), (150, 204, 128)),
+    "gold":    Theme("gold",    "golden hour",  (255, 236, 196), (28, 19, 6),  (232, 184, 92)),
 }
 
 
@@ -320,7 +321,8 @@ def _tracked_len(draw: ImageDraw.ImageDraw, text: str, font, tracking: float) ->
     return sum(draw.textlength(ch, font=font) for ch in text) + tracking * max(0, len(text) - 1)
 
 
-def _avatar_disc(avatar_bytes: bytes | None, d: int, ring) -> Image.Image | None:
+def _avatar_tile(avatar_bytes: bytes | None, d: int) -> Image.Image | None:
+    """The author's avatar as a rounded square (corner radius ~24% of the side), no border."""
     if not avatar_bytes:
         return None
     try:
@@ -330,14 +332,13 @@ def _avatar_disc(avatar_bytes: bytes | None, d: int, ring) -> Image.Image | None
     s = min(av.size)
     av = av.crop(((av.width - s) // 2, (av.height - s) // 2,
                   (av.width + s) // 2, (av.height + s) // 2))
-    ss = d * 4                                  # supersample for smooth edges
+    ss = d * 4                                  # supersample for smooth corners
     av = av.resize((ss, ss), Image.LANCZOS)
     m = Image.new("L", (ss, ss), 0)
-    ImageDraw.Draw(m).ellipse((0, 0, ss - 1, ss - 1), fill=255)
-    disc = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
-    disc.paste(av, (0, 0), m)
-    ImageDraw.Draw(disc).ellipse((2, 2, ss - 3, ss - 3), outline=ring + (255,), width=max(6, ss // 40))
-    return disc.resize((d, d), Image.LANCZOS)
+    ImageDraw.Draw(m).rounded_rectangle((0, 0, ss - 1, ss - 1), radius=int(ss * 0.24), fill=255)
+    tile = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
+    tile.paste(av, (0, 0), m)
+    return tile.resize((d, d), Image.LANCZOS)
 
 
 # ── public API ────────────────────────────────────────────────────────────────
@@ -376,17 +377,18 @@ def render_quote(avatar_bytes: bytes | None, text: str, name: str, handle: str =
         draw.text(((W - lw) / 2, y), line, font=lay.font, fill=place.ink)
         y += lay.line_h
 
-    # attribution: avatar disc + "— name" over "@handle", centred as one group
+    # attribution: avatar tile + "~ name" over "@handle", centred as one group
     y = place.top + lay.quote_h + int(lay.font.size * 0.9)
-    name_font = _font(_SANS, max(22, int(H * 0.032)))
+    # the name is set like a signature: the same italic serif as the quote, a touch larger
+    name_font = _font(_SERIF, max(30, int(H * 0.046)))
     handle_font = _font(_SANS, max(17, int(H * 0.022)))
-    tracking = name_font.size * 0.06
-    name_txt = f"— {name}".strip()
+    tracking = name_font.size * 0.01
+    name_txt = f"~ {name}".strip()
     handle_txt = (handle if handle.startswith("@") else f"@{handle}") if handle else ""
     text_w = max(_tracked_len(draw, name_txt, name_font, tracking),
                  draw.textlength(handle_txt, font=handle_font) if handle_txt else 0)
     d = int(H * 0.072)
-    disc = _avatar_disc(avatar_bytes, d, theme.accent)
+    disc = _avatar_tile(avatar_bytes, d)
     gap = int(d * 0.32) if disc else 0
     group_w = (d + gap if disc else 0) + text_w
     gx = (W - group_w) / 2

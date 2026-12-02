@@ -7,6 +7,8 @@ Ways in:
   • `/quote text:` — quote yourself (your name + avatar).
   • `/quote image:` with no text — zafven writes one short original line inspired
     by the picture (labelled ai-generated; never attributed to anyone pictured).
+  • `/quote theme:` picks the wallpaper by name — golden hour, amber haze, emerald
+    veil — or "surprise me" for a random one (the default).
 
 Cards are set on a random Asherin Empire background (amber / emerald / gold), with
 placement, ink and spacing computed per image (see core/quoteimg.py). Rendered
@@ -60,11 +62,18 @@ def _check_length(text: str) -> str:
     return text
 
 
-async def _render(author: discord.abc.User, text: str, seed: int, footer: str = "") -> bytes:
+THEME_CHOICES = [app_commands.Choice(name="surprise me (random)", value="random")] + [
+    app_commands.Choice(name=t.title, value=key) for key, t in quoteimg.THEMES.items()]
+
+
+async def _render(author: discord.abc.User, text: str, seed: int, footer: str = "",
+                  theme: str | None = None) -> bytes:
     avatar = await _avatar_bytes(author)
-    # random Asherin background per quote, seeded so the same quote stays stable
+    # a named theme if chosen, else a random Asherin background seeded per quote
+    background = theme if theme in quoteimg.THEMES else None
     return await asyncio.to_thread(
-        quoteimg.render_quote, avatar, text, author.display_name, _handle(author), footer, None, seed)
+        quoteimg.render_quote, avatar, text, author.display_name, _handle(author), footer,
+        background, seed)
 
 
 class QuoteCog(commands.Cog):
@@ -128,22 +137,27 @@ class QuoteCog(commands.Cog):
     @app_commands.describe(
         message_link="Link to a message in this server (right-click a message → Copy Message Link).",
         text="Or type the words to quote (uses YOUR name + avatar).",
-        image="With no text: zafven writes a short original quote inspired by this image.")
+        image="With no text: zafven writes a short original quote inspired by this image.",
+        theme="Wallpaper: golden hour, amber haze, emerald veil — or surprise me.")
+    @app_commands.choices(theme=THEME_CHOICES)
     @app_commands.guild_only()
     async def quote(self, interaction: discord.Interaction, message_link: str | None = None,
-                    text: str | None = None, image: discord.Attachment | None = None) -> None:
+                    text: str | None = None, image: discord.Attachment | None = None,
+                    theme: app_commands.Choice[str] | None = None) -> None:
         await interaction.response.defer(thinking=True)
+        bg = theme.value if theme is not None else None
         try:
             if message_link:
                 if text:
                     raise QuoteImageError("use a message link for its own words, or text for your own — not both.")
                 source = await self.source_message(interaction, message_link)
-                png = await _render(source.author, _check_length(source.clean_content or source.content), source.id)
+                png = await _render(source.author, _check_length(source.clean_content or source.content), source.id,
+                                    theme=bg)
             elif text and text.strip():
-                png = await _render(interaction.user, _check_length(text), interaction.id)
+                png = await _render(interaction.user, _check_length(text), interaction.id, theme=bg)
             elif image is not None:
                 line = _check_length(await self._inspired_text(image))
-                png = await _render(interaction.user, line, interaction.id, footer=_AI_FOOTER)
+                png = await _render(interaction.user, line, interaction.id, footer=_AI_FOOTER, theme=bg)
             else:
                 await interaction.followup.send(
                     "give me something to quote: a **message link**, **text** for your own quote, or an "
